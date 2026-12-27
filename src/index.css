@@ -1,0 +1,204 @@
+@import "tailwindcss";
+
+@theme {
+  --font-sans: "Be Vietnam Pro", system-ui, -apple-system, sans-serif;
+  --font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}
+
+@layer base {
+  html,
+  body {
+    font-family: var(--font-sans);
+    background-color: #f4f2ee;
+    color: #1e1b18;
+    overflow-x: hidden;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button:focus-visible,
+  a:focus-visible,
+  input:focus-visible,
+  textarea:focus-visible,
+  label:focus-visible {
+    outline: 2px solid #b83b1a;
+    outline-offset: 2px;
+  }
+}
+
+.label-3d-wrapper {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  will-change: transform;
+  width: max-content;
+}
+
+.label-3d {
+  pointer-events: auto;
+  cursor: pointer;
+  transform: translate(-50%, -100%);
+  opacity: 1;
+  transition: background-color 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.input-callout-wrapper {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: none;
+  will-change: transform;
+  width: max-content;
+}
+
+.label-3d:hover {
+  background-color: #fff7ed;
+  border-color: #c8431b;
+}
+
+.label-3d.active {
+  background-color: #b83b1a;
+  color: #ffffff;
+  border-color: #8c2a10;
+  box-shadow: 0 6px 16px rgba(184, 59, 26, 0.32);
+}
+
+.label-3d.active:hover {
+  background-color: #a33316;
+  border-color: #7c240d;
+}
+
+.label-3d.active .badge-num {
+  background-color: #ffffff;
+  color: #b83b1a;
+}
+
+.verb-hl {
+  background: #fde4df;
+  color: #9e2212;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.conn-hl {
+  background: #dff0fa;
+  color: #09527a;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-weight: 600;
+}
+
+.swap-hl {
+  cursor: pointer;
+  border-bottom: 1.5px dashed currentColor;
+  transition: filter 0.14s ease, transform 0.14s ease;
+}
+
+.swap-hl:hover {
+  filter: brightness(0.94);
+}
+
+@keyframes chartLineDraw {
+  from {
+    stroke-dashoffset: 1400;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+@keyframes chartBarRise {
+  from {
+    transform: scaleY(0);
+    opacity: 0.4;
+  }
+  to {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+@keyframes chartFadePop {
+  from {
+    opacity: 0;
+    transform: scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes cellPulseRing {
+  0%, 100% {
+    box-shadow: inset 0 0 0 2.5px #b83b1a, 0 0 0 0 rgba(184, 59, 26, 0.35);
+  }
+  50% {
+    box-shadow: inset 0 0 0 2.5px #b83b1a, 0 0 0 5px rgba(184, 59, 26, 0);
+  }
+}
+
+.chart-line-anim {
+  stroke-dasharray: 1400;
+  stroke-dashoffset: 0;
+  animation: chartLineDraw 1.05s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.chart-bar-anim {
+  transform-box: fill-box;
+  transform-origin: bottom;
+  animation: chartBarRise 0.65s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.chart-pop-anim {
+  transform-origin: center;
+  animation: chartFadePop 0.55s cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.cell-highlight-pulse {
+  animation: cellPulseRing 1.5s ease-in-out infinite;
+  position: relative;
+  z-index: 2;
+}
+
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #cec6ba;
+  border-radius: 99px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+@keyframes ladybugWobble {
+  0%, 100% {
+    transform: translate(-50%, -50%) rotate(-7deg);
+  }
+  50% {
+    transform: translate(-50%, -50%) rotate(7deg);
+  }
+}
+
+.ladybug-crawler {
+  animation: ladybugWobble 0.85s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .label-3d,
+  .chart-line-anim,
+  .chart-bar-anim,
+  .chart-pop-anim,
+  .cell-highlight-pulse,
+  .ladybug-crawler {
+    transition: none;
+    animation: none;
+  }
+}

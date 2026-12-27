@@ -1,0 +1,179 @@
+export const STORAGE_GEMINI_API_KEYS = 'kielts_gemini_api_keys_v1';
+export const STORAGE_GEMINI_ACTIVE_KEY_IDX = 'kielts_gemini_active_key_idx_v1';
+
+export type ApiKeySource = 'localStorage' | 'env' | 'none';
+
+export class QuotaExhaustedError extends Error {
+  readonly isQuotaError = true;
+  readonly needsApiKey = true;
+
+  constructor(
+    message = 'Đã chạm giới hạn quota Gemini API trên tất cả key và model dự phòng. Bạn có thể thử lại hoặc đổi/thêm API Key từ Gmail khác.',
+  ) {
+    super(message);
+    this.name = 'QuotaExhaustedError';
+  }
+}
+
+export class ApiKeyConfigError extends Error {
+  readonly needsApiKey = true;
+
+  constructor(
+    message = 'API Key chưa hợp lệ hoặc chưa được cấu hình. Hãy kiểm tra hoặc thêm Gemini API Key mới.',
+  ) {
+    super(message);
+    this.name = 'ApiKeyConfigError';
+  }
+}
+
+export function isQuotaExhaustedError(err: unknown): boolean {
+  if (err instanceof QuotaExhaustedError) return true;
+  if (err instanceof Error) {
+    if (err.name === 'QuotaExhaustedError') return true;
+    return /429|RESOURCE_EXHAUSTED|hết quota|giới hạn quota|chạm quota/i.test(err.message);
+  }
+  return false;
+}
+
+export function isApiKeyActionableError(err: unknown): boolean {
+  if (isQuotaExhaustedError(err) || err instanceof ApiKeyConfigError) return true;
+  if (err instanceof Error) {
+    return /API_KEY_INVALID|API Key|khóa API|PERMISSION_DENIED|403|401|chưa có.*key/i.test(err.message);
+  }
+  return false;
+}
+
+/**
+ * Splits multi-line / comma-separated API keys, trims whitespace,
+ * strips empty or comment lines, and deduplicates while keeping order.
+ */
+export function parseApiKeyLines(raw: string): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const part of raw.split(/[\r\n,;]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (!seen.has(trimmed)) {
+      seen.add(trimmed);
+      out.push(trimmed);
+    }
+  }
+  return out;
+}
+
+function getSafeStorage(): Storage | null {
+  try {
+    if (typeof window !== 'undefined' && window.localStorage) {
+      return window.localStorage;
+    }
+  } catch {
+    // Ignore storage access errors in restricted frames
+  }
+  return null;
+}
+
+export function getUserApiKeys(): string[] {
+  const storage = getSafeStorage();
+  if (!storage) return [];
+  const raw = storage.getItem(STORAGE_GEMINI_API_KEYS) ?? '';
+  return parseApiKeyLines(raw);
+}
+
+export function getUserApiKeysRawText(): string {
+  const storage = getSafeStorage();
+  if (!storage) return '';
+  return storage.getItem(STORAGE_GEMINI_API_KEYS) ?? '';
+}
+
+export function saveUserApiKeys(rawOrList: string | string[]): string[] {
+  const list = Array.isArray(rawOrList)
+    ? parseApiKeyLines(rawOrList.join('\n'))
+    : parseApiKeyLines(rawOrList);
+  const storage = getSafeStorage();
+  if (storage) {
+    if (list.length === 0) {
+      storage.removeItem(STORAGE_GEMINI_API_KEYS);
+      storage.removeItem(STORAGE_GEMINI_ACTIVE_KEY_IDX);
+    } else {
+      storage.setItem(STORAGE_GEMINI_API_KEYS, list.join('\n'));
+      storage.setItem(STORAGE_GEMINI_ACTIVE_KEY_IDX, '0');
+    }
+  }
+  return list;
+}
+
+export function getActiveKeyIndex(totalKeys: number): number {
+  if (totalKeys <= 0) return 0;
+  const storage = getSafeStorage();
+  if (!storage) return 0;
+  const raw = Number(storage.getItem(STORAGE_GEMINI_ACTIVE_KEY_IDX) ?? '0');
+  if (!Number.isFinite(raw) || raw < 0) return 0;
+  return Math.floor(raw) % totalKeys;
+}
+
+export function setActiveKeyIndex(idx: number): void {
+  const storage = getSafeStorage();
+  if (!storage) return;
+  storage.setItem(STORAGE_GEMINI_ACTIVE_KEY_IDX, String(Math.max(0, Math.floor(idx))));
+}
+
+/**
+ * Rotates key array so the currently active key index comes first,
+ * preserving full round-robin coverage of all keys.
+ */
+export function orderKeysFromActive(keys: string[], activeIdx = 0): string[] {
+  if (keys.length <= 1) return [...keys];
+  const start = ((activeIdx % keys.length) + keys.length) % keys.length;
+  return [...keys.slice(start), ...keys.slice(0, start)];
+}
+
+export function getEnvFallbackApiKey(): string {
+  try {
+    const viteMeta = (import.meta as unknown as { env?: Record<string, string | undefined> })?.env;
+    const viteKey = viteMeta?.VITE_GEMINI_API_KEY?.trim();
+    if (viteKey) return viteKey;
+  } catch {
+    // Ignore outside Vite
+  }
+  try {
+    if (typeof process !== 'undefined' && process.env) {
+      const nodeKey = (process.env.API_KEY || process.env.GEMINI_API_KEY || '').trim();
+      if (nodeKey) return nodeKey;
+    }
+  } catch {
+    // Ignore in browser
+  }
+  return '';
+}
+
+/**
+ * Smart key resolver:
+ * 1) Priority: user-entered keys in localStorage
+ * 2) Fallback: environment variable (VITE_GEMINI_API_KEY / process.env.API_KEY)
+ */
+export function getResolvedApiKeys(): { keys: string[]; source: ApiKeySource } {
+  const userKeys = getUserApiKeys();
+  if (userKeys.length > 0) {
+    return {
+      keys: orderKeysFromActive(userKeys, getActiveKeyIndex(userKeys.length)),
+      source: 'localStorage',
+    };
+  }
+  const envKey = getEnvFallbackApiKey();
+  if (envKey) {
+    return {
+      keys: [envKey],
+      source: 'env',
+    };
+  }
+  return {
+    keys: [],
+    source: 'none',
+  };
+}
+
+export function maskApiKey(key: string): string {
+  const clean = key.trim();
+  if (clean.length <= 10) return clean ? '••••••' : '';
+  return `${clean.slice(0, 6)}••••${clean.slice(-4)}`;
+}

@@ -1,0 +1,6 @@
+{
+  "name": "IELTS 3D Studio",
+  "description": "Studio học IELTS Writing Task 1 với mô hình 3D tương tác (Process, Diagram, Maps) và AI tự dựng khối 3D từ đề bài và ảnh sơ đồ.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
