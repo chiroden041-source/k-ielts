@@ -2,7 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   ApiKeyConfigError,
+  buildModelCandidateList,
+  DEFAULT_GEMINI_MODEL,
   getActiveKeyIndex,
+  getPreferredGeminiModel,
   getResolvedApiKeys,
   getUserApiKeys,
   isApiKeyActionableError,
@@ -11,10 +14,14 @@ import {
   orderKeysFromActive,
   parseApiKeyLines,
   QuotaExhaustedError,
+  sanitizeModelName,
+  savePreferredGeminiModel,
   saveUserApiKeys,
   setActiveKeyIndex,
+  shouldOmitThinkingConfig,
   STORAGE_GEMINI_ACTIVE_KEY_IDX,
   STORAGE_GEMINI_API_KEYS,
+  STORAGE_GEMINI_MODEL,
 } from './apiKeys';
 
 function createMockStorage(): Storage {
@@ -119,6 +126,28 @@ test('saveUserApiKeys prioritizes localStorage keys over env fallback and rotate
       process.env.API_KEY = prevKey;
     }
   }
+});
+
+test('preferred Gemini model defaults to gemini-3.5-flash-lite, sanitizes prefixes, and saves to localStorage', () => {
+  assert.equal(DEFAULT_GEMINI_MODEL, 'gemini-3.5-flash-lite');
+  assert.equal(sanitizeModelName(' models/gemini-3.5-flash-lite '), 'gemini-3.5-flash-lite');
+  assert.equal(sanitizeModelName('   '), 'gemini-3.5-flash-lite');
+  assert.equal(shouldOmitThinkingConfig('gemini-3.5-flash-lite'), true);
+  assert.equal(shouldOmitThinkingConfig('gemini-4-neon'), false);
+  assert.deepEqual(buildModelCandidateList('gemini-3.5-flash-lite'), ['gemini-3.5-flash-lite']);
+  assert.deepEqual(buildModelCandidateList('gemini-4-flash'), ['gemini-4-flash', 'gemini-3.5-flash-lite']);
+
+  withMockWindowStorage((storage) => {
+    assert.equal(getPreferredGeminiModel(), 'gemini-3.5-flash-lite');
+    const saved = savePreferredGeminiModel('models/gemini-4-flash');
+    assert.equal(saved, 'gemini-4-flash');
+    assert.equal(storage.getItem(STORAGE_GEMINI_MODEL), 'gemini-4-flash');
+    assert.equal(getPreferredGeminiModel(), 'gemini-4-flash');
+
+    const reset = savePreferredGeminiModel('');
+    assert.equal(reset, 'gemini-3.5-flash-lite');
+    assert.equal(getPreferredGeminiModel(), 'gemini-3.5-flash-lite');
+  });
 });
 
 test('orderKeysFromActive handles negative/overflow indices and maskApiKey obscures secrets', () => {

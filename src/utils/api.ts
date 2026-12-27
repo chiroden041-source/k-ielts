@@ -7,11 +7,16 @@ import type {
 } from '../types/topic';
 import {
   ApiKeyConfigError,
+  buildModelCandidateList,
+  DEFAULT_GEMINI_MODEL,
+  getPreferredGeminiModel,
   getResolvedApiKeys,
   getUserApiKeys,
   maskApiKey,
   QuotaExhaustedError,
+  sanitizeModelName,
   setActiveKeyIndex,
+  shouldOmitThinkingConfig,
 } from './apiKeys';
 import { compressImageForAI } from './imageUtils';
 import {
@@ -24,11 +29,6 @@ import {
 import { safeJsonExtract, validateTopicSpec } from './topicHelpers';
 
 export const DEFAULT_AI_TIMEOUT_MS = 60_000;
-
-const STATIC_REST_MODEL_TIERS: ReadonlyArray<readonly string[]> = [
-  ['gemini-2.5-flash'],
-  ['gemini-2.5-flash-lite'],
-];
 
 export class RequestCancelledError extends Error {
   constructor(message = 'Đã hủy yêu cầu.') {
@@ -55,7 +55,10 @@ class StaticHostNoBackendError extends Error {
 }
 
 function buildApiHeaders(): Record<string, string> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'X-Gemini-Model': getPreferredGeminiModel(),
+  };
   const resolved = getResolvedApiKeys();
   if (resolved.keys.length > 0 && (resolved.source === 'localStorage' || resolved.source === 'env')) {
     // Only send custom localStorage keys (or client VITE env key) to server;
@@ -190,10 +193,78 @@ interface DirectRestPart {
   inline_data?: { mime_type: string; data: string };
 }
 
+function isThinkingUnsupportedRestError(status: number, errMsg: string): boolean {
+  return (
+    (status === 400 || /INVALID_ARGUMENT/i.test(errMsg)) &&
+    /thinking|thinkingConfig|thinkingBudget|thinking_level|Unknown name|not supported/i.test(errMsg)
+  );
+}
+
+async function postDirectRestGenerateContent(params: {
+  model: string;
+  apiKey: string;
+  parts: DirectRestPart[];
+  systemInstruction?: string;
+  jsonMode: boolean;
+  maxOutputTokens?: number;
+  signal?: AbortSignal;
+}): Promise<{ res: Response; body: Record<string, unknown> | null }> {
+  const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(params.model)}:generateContent?key=${encodeURIComponent(params.apiKey)}`;
+  const omitThinking = shouldOmitThinkingConfig(params.model);
+
+  const buildRequestBody = (includeThinking: boolean) => {
+    const generationConfig: Record<string, unknown> = {};
+    if (params.jsonMode) {
+      generationConfig.responseMimeType = 'application/json';
+    }
+    if (typeof params.maxOutputTokens === 'number') {
+      generationConfig.maxOutputTokens = params.maxOutputTokens;
+    }
+    if (includeThinking) {
+      generationConfig.thinkingConfig = { thinkingBudget: 0 };
+    }
+    return {
+      ...(params.systemInstruction
+        ? { system_instruction: { parts: [{ text: params.systemInstruction }] } }
+        : {}),
+      contents: [{ role: 'user', parts: params.parts }],
+      ...(Object.keys(generationConfig).length > 0 ? { generationConfig } : {}),
+    };
+  };
+
+  const executeAttempt = async (includeThinking: boolean) => {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      signal: params.signal,
+      body: JSON.stringify(buildRequestBody(includeThinking)),
+    });
+    const rawText = await res.text();
+    let body: Record<string, unknown> | null = null;
+    try {
+      body = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+    } catch {
+      body = null;
+    }
+    return { res, body };
+  };
+
+  const first = await executeAttempt(!omitThinking);
+  if (!omitThinking && !first.res.ok) {
+    const errObj = first.body?.error as { message?: string } | undefined;
+    const errMsg = errObj?.message || `HTTP ${first.res.status}`;
+    if (isThinkingUnsupportedRestError(first.res.status, errMsg)) {
+      return executeAttempt(false);
+    }
+  }
+  return first;
+}
+
 /**
  * Direct browser REST fallback ONLY used when deployed on static hosting
- * without Express `/api/*` (e.g., GitHub Pages). Implements the exact same
- * key rotation + gemini-2.5-flash -> gemini-2.5-flash-lite fallback.
+ * without Express `/api/*` (e.g., GitHub Pages). Implements key rotation
+ * across the active Gemini model (default: gemini-3.5-flash-lite) and
+ * skips thinkingConfig on Flash-Lite or unsupported models.
  */
 async function callGeminiDirectRestWithFallback(params: {
   parts: DirectRestPart[];
@@ -208,6 +279,7 @@ async function callGeminiDirectRestWithFallback(params: {
     );
   }
 
+  const candidateModels = buildModelCandidateList(getPreferredGeminiModel());
   let sawQuota = false;
   let sawInvalid = false;
   let lastMessage = '';
@@ -216,77 +288,71 @@ async function callGeminiDirectRestWithFallback(params: {
   const { signal, didTimeOut, cleanup } = createCombinedAbortSignal(timeoutMs, params.signal);
 
   try {
-    for (const tierModels of STATIC_REST_MODEL_TIERS) {
-      for (const model of tierModels) {
-        for (let keyIdx = 0; keyIdx < resolved.keys.length; keyIdx++) {
-          const apiKey = resolved.keys[keyIdx];
-          const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    for (const model of candidateModels) {
+      let modelNotFound = false;
 
-          const res = await fetch(endpoint, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            signal,
-            body: JSON.stringify({
-              system_instruction: { parts: [{ text: params.systemInstruction }] },
-              contents: [{ role: 'user', parts: params.parts }],
-              generationConfig: {
-                responseMimeType: 'application/json',
-                thinkingConfig: { thinkingBudget: 0 },
-              },
-            }),
-          });
+      for (let keyIdx = 0; keyIdx < resolved.keys.length; keyIdx++) {
+        const apiKey = resolved.keys[keyIdx];
+        const { res, body } = await postDirectRestGenerateContent({
+          model,
+          apiKey,
+          parts: params.parts,
+          systemInstruction: params.systemInstruction,
+          jsonMode: true,
+          signal,
+        });
 
-          const rawText = await res.text();
-          let body: Record<string, unknown> | null = null;
+        if (res.ok && body) {
+          const candidates = Array.isArray(body.candidates) ? body.candidates : [];
+          const firstContent = (candidates[0] as { content?: { parts?: Array<{ text?: string }> } } | undefined)
+            ?.content;
+          const outText =
+            firstContent?.parts
+              ?.map((p) => (typeof p.text === 'string' ? p.text : ''))
+              .join('') ?? '';
+          if (!outText.trim()) {
+            throw new Error('Dữ liệu AI trả về bị rỗng. Vui lòng bấm Thử lại.');
+          }
+          if (resolved.source === 'localStorage' && resolved.keys.length > 1 && keyIdx > 0) {
+            setActiveKeyIndex(keyIdx);
+          }
           try {
-            body = rawText ? (JSON.parse(rawText) as Record<string, unknown>) : null;
+            return safeJsonExtract(outText);
           } catch {
-            body = null;
+            throw new Error(
+              'Dữ liệu AI trả về bị cắt cụt hoặc chưa đúng định dạng JSON. Vui lòng bấm Thử lại.',
+            );
           }
-
-          if (res.ok && body) {
-            const candidates = Array.isArray(body.candidates) ? body.candidates : [];
-            const firstContent = (candidates[0] as { content?: { parts?: Array<{ text?: string }> } } | undefined)
-              ?.content;
-            const outText =
-              firstContent?.parts
-                ?.map((p) => (typeof p.text === 'string' ? p.text : ''))
-                .join('') ?? '';
-            if (!outText.trim()) {
-              throw new Error('Dữ liệu AI trả về bị rỗng. Vui lòng bấm Thử lại.');
-            }
-            if (resolved.source === 'localStorage' && resolved.keys.length > 1 && keyIdx > 0) {
-              setActiveKeyIndex(keyIdx);
-            }
-            try {
-              return safeJsonExtract(outText);
-            } catch {
-              throw new Error(
-                'Dữ liệu AI trả về bị cắt cụt hoặc chưa đúng định dạng JSON. Vui lòng bấm Thử lại.',
-              );
-            }
-          }
-
-          const errObj = body?.error as { message?: string; status?: string } | undefined;
-          const errMsg = errObj?.message || `HTTP ${res.status}`;
-          lastMessage = errMsg;
-
-          if (res.status === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(errMsg)) {
-            sawQuota = true;
-            continue;
-          }
-          if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(errMsg)) {
-            sawInvalid = true;
-            continue;
-          }
-          throw new Error(errMsg);
         }
+
+        const errObj = body?.error as { message?: string; status?: string } | undefined;
+        const errMsg = errObj?.message || `HTTP ${res.status}`;
+        lastMessage = errMsg;
+
+        if (res.status === 404 || /NOT_FOUND|is not found|not supported for generateContent/i.test(errMsg)) {
+          modelNotFound = true;
+          break;
+        }
+        if (res.status === 429 || /RESOURCE_EXHAUSTED|quota|rate limit/i.test(errMsg)) {
+          sawQuota = true;
+          continue;
+        }
+        if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(errMsg)) {
+          sawInvalid = true;
+          continue;
+        }
+        throw new Error(errMsg);
       }
+
+      if (modelNotFound) {
+        continue;
+      }
+      break;
     }
 
     if (sawQuota) {
       throw new QuotaExhaustedError(
-        `Đã thử hết ${resolved.keys.length} API Key (cả gemini-2.5-flash & gemini-2.5-flash-lite) nhưng đều chạm quota. Hãy thử lại hoặc thêm Key từ Gmail khác.`,
+        `Đã thử hết ${resolved.keys.length} API Key trên model ${candidateModels.join(' / ')} nhưng đều chạm quota. Hãy thử lại hoặc thêm Key từ Gmail khác.`,
       );
     }
     if (sawInvalid) {
@@ -319,11 +385,12 @@ export interface ApiKeyCheckResult {
   message: string;
 }
 
-export async function checkGeminiKeys(keys: string[]): Promise<ApiKeyCheckResult[]> {
+export async function checkGeminiKeys(keys: string[], modelOverride?: string): Promise<ApiKeyCheckResult[]> {
+  const targetModel = sanitizeModelName(modelOverride ?? getPreferredGeminiModel());
   try {
     const data = await fetchJsonWithTimeout<{ results?: ApiKeyCheckResult[] }>(
       '/api/gemini/check-key',
-      { keys },
+      { keys, model: targetModel },
       {
         timeoutMs: 25_000,
         fallbackError: 'Không thể kiểm tra trạng thái API Key lúc này.',
@@ -338,68 +405,80 @@ export async function checkGeminiKeys(keys: string[]): Promise<ApiKeyCheckResult
     if (targetKeys.length === 0) {
       throw new ApiKeyConfigError('Chưa có API Key nào để kiểm tra.');
     }
+    const modelsToTry = buildModelCandidateList(targetModel);
     return Promise.all(
       targetKeys.map(async (key, index): Promise<ApiKeyCheckResult> => {
-        try {
-          const res = await fetch(
-            `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(key)}`,
-            {
-              method: 'POST',
-              headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({
-                contents: [{ role: 'user', parts: [{ text: 'OK' }] }],
-                generationConfig: { maxOutputTokens: 4, thinkingConfig: { thinkingBudget: 0 } },
-              }),
-            },
-          );
-          if (res.ok) {
-            return {
-              index,
-              masked: maskApiKey(key),
-              source: keys.length > 0 ? 'user' : 'env',
-              ok: true,
-              status: 'ok',
-              message: 'Hoạt động tốt (gemini-2.5-flash)',
-            };
-          }
-          if (res.status === 429) {
+        for (const candidateModel of modelsToTry) {
+          try {
+            const { res, body } = await postDirectRestGenerateContent({
+              model: candidateModel,
+              apiKey: key,
+              parts: [{ text: 'OK' }],
+              jsonMode: false,
+              maxOutputTokens: 8,
+            });
+            if (res.ok) {
+              return {
+                index,
+                masked: maskApiKey(key),
+                source: keys.length > 0 ? 'user' : 'env',
+                ok: true,
+                status: 'ok',
+                message: `Hoạt động tốt (${candidateModel})`,
+              };
+            }
+            const errObj = body?.error as { message?: string } | undefined;
+            const errMsg = errObj?.message || `HTTP ${res.status}`;
+            if (res.status === 404 || /NOT_FOUND/i.test(errMsg)) {
+              continue;
+            }
+            if (res.status === 429) {
+              return {
+                index,
+                masked: maskApiKey(key),
+                source: keys.length > 0 ? 'user' : 'env',
+                ok: false,
+                status: 'quota',
+                message: 'Đang chạm giới hạn quota (429)',
+              };
+            }
+            if (res.status === 401 || res.status === 403 || res.status === 400) {
+              return {
+                index,
+                masked: maskApiKey(key),
+                source: keys.length > 0 ? 'user' : 'env',
+                ok: false,
+                status: 'invalid',
+                message: 'API Key không hợp lệ',
+              };
+            }
             return {
               index,
               masked: maskApiKey(key),
               source: keys.length > 0 ? 'user' : 'env',
               ok: false,
-              status: 'quota',
-              message: 'Đang chạm giới hạn quota (429)',
+              status: 'error',
+              message: errMsg,
             };
-          }
-          if (res.status === 401 || res.status === 403 || res.status === 400) {
+          } catch {
             return {
               index,
               masked: maskApiKey(key),
               source: keys.length > 0 ? 'user' : 'env',
               ok: false,
-              status: 'invalid',
-              message: 'API Key không hợp lệ',
+              status: 'error',
+              message: 'Lỗi kết nối mạng',
             };
           }
-          return {
-            index,
-            masked: maskApiKey(key),
-            source: keys.length > 0 ? 'user' : 'env',
-            ok: false,
-            status: 'error',
-            message: `Lỗi HTTP ${res.status}`,
-          };
-        } catch {
-          return {
-            index,
-            masked: maskApiKey(key),
-            source: keys.length > 0 ? 'user' : 'env',
-            ok: false,
-            status: 'error',
-            message: 'Lỗi kết nối mạng',
-          };
         }
+        return {
+          index,
+          masked: maskApiKey(key),
+          source: keys.length > 0 ? 'user' : 'env',
+          ok: false,
+          status: 'error',
+          message: `Model ${DEFAULT_GEMINI_MODEL} không khả dụng`,
+        };
       }),
     );
   }

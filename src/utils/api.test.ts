@@ -6,7 +6,7 @@ import {
   isRequestCancelledError,
   RequestCancelledError,
 } from './api';
-import { QuotaExhaustedError, saveUserApiKeys, STORAGE_GEMINI_ACTIVE_KEY_IDX } from './apiKeys';
+import { QuotaExhaustedError, savePreferredGeminiModel, saveUserApiKeys, STORAGE_GEMINI_ACTIVE_KEY_IDX } from './apiKeys';
 
 test('fetchJsonWithTimeout returns parsed JSON on success', async () => {
   const originalFetch = globalThis.fetch;
@@ -203,7 +203,7 @@ const SAMPLE_GENERATED_TOPIC = {
   ],
 };
 
-test('generateTopicFromAI static fallback rotates from quota-exhausted key #1 to key #2', async () => {
+test('generateTopicFromAI static fallback uses gemini-3.5-flash-lite without thinkingConfig and rotates keys on 429', async () => {
   const originalFetch = globalThis.fetch;
   const prevWindow = (globalThis as { window?: unknown }).window;
   const storage = createMockLocalStorage();
@@ -211,11 +211,15 @@ test('generateTopicFromAI static fallback rotates from quota-exhausted key #1 to
   saveUserApiKeys(['AIzaSyKeyOne111111', 'AIzaSyKeyTwo222222']);
 
   const calledEndpoints: string[] = [];
-  globalThis.fetch = async (input) => {
+  const restBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (input, init) => {
     const url = String(input);
     calledEndpoints.push(url);
     if (url === '/api/gemini/generate-topic') {
       return new Response('Not Found', { status: 404 });
+    }
+    if (init?.body) {
+      restBodies.push(JSON.parse(String(init.body)) as Record<string, unknown>);
     }
     if (url.includes('AIzaSyKeyOne111111')) {
       return new Response(
@@ -240,10 +244,15 @@ test('generateTopicFromAI static fallback rotates from quota-exhausted key #1 to
     const topic = await generateTopicFromAI({ prompt: 'Describe coffee production' });
     assert.equal(topic.title, 'Coffee Processing');
     assert.equal(calledEndpoints.length, 3);
-    assert.equal(calledEndpoints[1].includes('gemini-2.5-flash'), true);
+    assert.equal(calledEndpoints[1].includes('gemini-3.5-flash-lite:'), true);
     assert.equal(calledEndpoints[1].includes('AIzaSyKeyOne111111'), true);
+    assert.equal(calledEndpoints[2].includes('gemini-3.5-flash-lite:'), true);
     assert.equal(calledEndpoints[2].includes('AIzaSyKeyTwo222222'), true);
-    // Active index persisted to key #2 (index 1)
+    // thinkingConfig MUST be omitted for gemini-3.5-flash-lite
+    assert.equal(
+      (restBodies[0]?.generationConfig as Record<string, unknown> | undefined)?.thinkingConfig,
+      undefined,
+    );
     assert.equal(storage.getItem(STORAGE_GEMINI_ACTIVE_KEY_IDX), '1');
   } finally {
     globalThis.fetch = originalFetch;
@@ -255,44 +264,56 @@ test('generateTopicFromAI static fallback rotates from quota-exhausted key #1 to
   }
 });
 
-test('generateTopicFromAI static fallback downgrades from gemini-2.5-flash to gemini-2.5-flash-lite on 429', async () => {
+test('generateTopicFromAI static fallback retries without thinkingConfig when a custom model returns 400 thinking error', async () => {
   const originalFetch = globalThis.fetch;
   const prevWindow = (globalThis as { window?: unknown }).window;
   const storage = createMockLocalStorage();
   (globalThis as { window?: unknown }).window = { localStorage: storage };
   saveUserApiKeys(['AIzaSySingleKey1111']);
+  savePreferredGeminiModel('gemini-custom-preview');
 
-  const calledEndpoints: string[] = [];
-  globalThis.fetch = async (input) => {
+  const restBodies: Array<Record<string, unknown>> = [];
+  globalThis.fetch = async (input, init) => {
     const url = String(input);
-    calledEndpoints.push(url);
     if (url === '/api/gemini/generate-topic') {
       return new Response('<html>static 404</html>', { status: 404 });
     }
-    if (url.includes('gemini-2.5-flash:')) {
-      return new Response(
-        JSON.stringify({ error: { message: 'Quota exceeded', status: 'RESOURCE_EXHAUSTED' } }),
-        { status: 429, headers: { 'Content-Type': 'application/json' } },
-      );
-    }
-    if (url.includes('gemini-2.5-flash-lite:')) {
+    const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>;
+    restBodies.push(body);
+    const genCfg = (body.generationConfig ?? {}) as Record<string, unknown>;
+    if (genCfg.thinkingConfig) {
       return new Response(
         JSON.stringify({
-          candidates: [
-            { content: { parts: [{ text: JSON.stringify(SAMPLE_GENERATED_TOPIC) }] } },
-          ],
+          error: {
+            message: 'Unknown name "thinkingConfig" in generationConfig',
+            status: 'INVALID_ARGUMENT',
+          },
         }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
       );
     }
-    throw new Error(`Unexpected URL: ${url}`);
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          { content: { parts: [{ text: JSON.stringify(SAMPLE_GENERATED_TOPIC) }] } },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
   };
 
   try {
     const topic = await generateTopicFromAI({ prompt: 'Describe coffee production' });
     assert.equal(topic.title, 'Coffee Processing');
-    assert.equal(calledEndpoints.some((u) => u.includes('gemini-2.5-flash:')), true);
-    assert.equal(calledEndpoints.some((u) => u.includes('gemini-2.5-flash-lite:')), true);
+    assert.equal(restBodies.length, 2);
+    assert.notEqual(
+      (restBodies[0].generationConfig as Record<string, unknown>).thinkingConfig,
+      undefined,
+    );
+    assert.equal(
+      (restBodies[1].generationConfig as Record<string, unknown>).thinkingConfig,
+      undefined,
+    );
   } finally {
     globalThis.fetch = originalFetch;
     if (prevWindow === undefined) {
@@ -303,7 +324,7 @@ test('generateTopicFromAI static fallback downgrades from gemini-2.5-flash to ge
   }
 });
 
-test('generateTopicFromAI static fallback throws QuotaExhaustedError when all keys and lite model hit 429', async () => {
+test('generateTopicFromAI static fallback throws QuotaExhaustedError when all keys hit 429 on gemini-3.5-flash-lite', async () => {
   const originalFetch = globalThis.fetch;
   const prevWindow = (globalThis as { window?: unknown }).window;
   const storage = createMockLocalStorage();

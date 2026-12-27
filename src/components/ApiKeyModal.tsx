@@ -11,10 +11,14 @@ import {
   X,
 } from 'lucide-react';
 import {
+  DEFAULT_GEMINI_MODEL,
+  getPreferredGeminiModel,
   getResolvedApiKeys,
   getUserApiKeysRawText,
   maskApiKey,
   parseApiKeyLines,
+  sanitizeModelName,
+  savePreferredGeminiModel,
   saveUserApiKeys,
 } from '../utils/apiKeys';
 import { checkGeminiKeys, type ApiKeyCheckResult } from '../utils/api';
@@ -28,6 +32,7 @@ interface ApiKeyModalProps {
 
 export function ApiKeyModal({ open, onClose, onKeysUpdated, onNotify }: ApiKeyModalProps) {
   const [rawInput, setRawInput] = useState('');
+  const [modelInput, setModelInput] = useState(DEFAULT_GEMINI_MODEL);
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState('');
   const [checkResults, setCheckResults] = useState<ApiKeyCheckResult[]>([]);
@@ -35,22 +40,29 @@ export function ApiKeyModal({ open, onClose, onKeysUpdated, onNotify }: ApiKeyMo
   useEffect(() => {
     if (!open) return;
     setRawInput(getUserApiKeysRawText());
+    setModelInput(getPreferredGeminiModel());
     setCheckError('');
     setCheckResults([]);
   }, [open]);
 
   const parsedKeys = useMemo(() => parseApiKeyLines(rawInput), [rawInput]);
+  const sanitizedModel = useMemo(() => sanitizeModelName(modelInput), [modelInput]);
   const currentResolved = useMemo(() => (open ? getResolvedApiKeys() : { keys: [], source: 'none' as const }), [open]);
 
   if (!open) return null;
 
   const handleSave = () => {
     const saved = saveUserApiKeys(rawInput);
+    const savedModel = savePreferredGeminiModel(modelInput);
     onKeysUpdated(saved.length);
     if (saved.length > 0) {
-      onNotify(`Đã lưu ${saved.length} Gemini API Key vào trình duyệt (tự động xoay vòng khi hết quota).`);
+      onNotify(
+        `Đã lưu ${saved.length} Gemini API Key & model ${savedModel} vào trình duyệt.`,
+      );
     } else {
-      onNotify('Đã xóa Key cá nhân; ứng dụng sẽ dùng cấu hình mặc định của hệ thống.');
+      onNotify(
+        `Đã lưu model ${savedModel}; ứng dụng dùng API Key mặc định của hệ thống.`,
+      );
     }
     onClose();
   };
@@ -69,7 +81,7 @@ export function ApiKeyModal({ open, onClose, onKeysUpdated, onNotify }: ApiKeyMo
     setCheckError('');
     setCheckResults([]);
     try {
-      const results = await checkGeminiKeys(parsedKeys);
+      const results = await checkGeminiKeys(parsedKeys, sanitizedModel);
       setCheckResults(results);
     } catch (err) {
       setCheckError(err instanceof Error ? err.message : 'Không thể kiểm tra trạng thái Key lúc này.');
@@ -101,7 +113,7 @@ export function ApiKeyModal({ open, onClose, onKeysUpdated, onNotify }: ApiKeyMo
                 Cấu hình Gemini API Key
               </h2>
               <p className="text-[11px] text-orange-100 truncate">
-                Tự động xoay vòng nhiều Gmail &amp; dự phòng Flash-Lite khi hết quota
+                Mặc định {DEFAULT_GEMINI_MODEL} · Tự động xoay vòng nhiều Gmail khi hết quota
               </p>
             </div>
           </div>
@@ -149,9 +161,49 @@ export function ApiKeyModal({ open, onClose, onKeysUpdated, onNotify }: ApiKeyMo
                 và bấm <strong>Create API key</strong>.
               </li>
               <li>
-                Bạn có thể dán <strong>nhiều Key từ các tài khoản Gmail khác nhau</strong> (mỗi dòng 1 key). Khi Key #1 chạm quota (429), K&apos;ielts sẽ tự động chuyển ngay sang Key #2 và model dự phòng <code>Flash-Lite</code>.
+                Bạn có thể dán <strong>nhiều Key từ các tài khoản Gmail khác nhau</strong> (mỗi dòng 1 key). Khi Key #1 chạm quota (429), K&apos;ielts sẽ tự động chuyển ngay sang Key #2 trên model <code>{sanitizedModel}</code>.
               </li>
             </ol>
+          </div>
+
+          {/* Model ID input */}
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor="gemini-model-input" className="text-xs font-bold text-stone-800">
+                Tên Model AI
+              </label>
+              {sanitizedModel !== DEFAULT_GEMINI_MODEL && (
+                <button
+                  type="button"
+                  data-testid="api-model-reset-btn"
+                  onClick={() => setModelInput(DEFAULT_GEMINI_MODEL)}
+                  className="text-[11px] font-semibold text-[#b83b1a] hover:underline"
+                >
+                  Đặt lại mặc định ({DEFAULT_GEMINI_MODEL})
+                </button>
+              )}
+            </div>
+            <div className="flex items-center gap-2">
+              <input
+                id="gemini-model-input"
+                data-testid="api-model-input"
+                type="text"
+                value={modelInput}
+                onChange={(e) => {
+                  setModelInput(e.target.value);
+                  if (checkResults.length > 0) setCheckResults([]);
+                  if (checkError) setCheckError('');
+                }}
+                spellCheck={false}
+                autoCapitalize="off"
+                autoCorrect="off"
+                placeholder={DEFAULT_GEMINI_MODEL}
+                className="flex-1 px-3 py-2 rounded-xl border border-stone-300 bg-[#faf9f7] text-xs font-mono text-stone-900 placeholder:text-stone-400 focus:outline-none focus:border-[#b83b1a]"
+              />
+            </div>
+            <p className="text-[11px] text-stone-500">
+              Mặc định dùng <code className="font-mono text-stone-700">{DEFAULT_GEMINI_MODEL}</code>. Tự sửa trực tiếp tại đây nếu Google phát hành tên model mới.
+            </p>
           </div>
 
           {/* Multi-key textarea */}

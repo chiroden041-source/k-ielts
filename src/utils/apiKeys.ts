@@ -1,14 +1,36 @@
 export const STORAGE_GEMINI_API_KEYS = 'kielts_gemini_api_keys_v1';
 export const STORAGE_GEMINI_ACTIVE_KEY_IDX = 'kielts_gemini_active_key_idx_v1';
+export const STORAGE_GEMINI_MODEL = 'kielts_gemini_model_v1';
+export const DEFAULT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 export type ApiKeySource = 'localStorage' | 'env' | 'none';
+
+export function sanitizeModelName(raw: string | undefined | null): string {
+  const cleaned = (raw ?? '')
+    .trim()
+    .replace(/^models\//i, '')
+    .replace(/\s+/g, '');
+  return cleaned || DEFAULT_GEMINI_MODEL;
+}
+
+export function shouldOmitThinkingConfig(model: string): boolean {
+  return /3\.5-flash-lite|flash-lite/i.test(model);
+}
+
+export function buildModelCandidateList(preferredModel?: string): string[] {
+  const primary = sanitizeModelName(preferredModel);
+  if (primary === DEFAULT_GEMINI_MODEL) {
+    return [DEFAULT_GEMINI_MODEL];
+  }
+  return [primary, DEFAULT_GEMINI_MODEL];
+}
 
 export class QuotaExhaustedError extends Error {
   readonly isQuotaError = true;
   readonly needsApiKey = true;
 
   constructor(
-    message = 'Đã chạm giới hạn quota Gemini API trên tất cả key và model dự phòng. Bạn có thể thử lại hoặc đổi/thêm API Key từ Gmail khác.',
+    message = 'Đã chạm giới hạn quota Gemini API trên tất cả key. Bạn có thể thử lại hoặc đổi/thêm API Key từ Gmail khác.',
   ) {
     super(message);
     this.name = 'QuotaExhaustedError';
@@ -70,6 +92,22 @@ function getSafeStorage(): Storage | null {
     // Ignore storage access errors in restricted frames
   }
   return null;
+}
+
+export function getPreferredGeminiModel(): string {
+  const storage = getSafeStorage();
+  if (!storage) return DEFAULT_GEMINI_MODEL;
+  const raw = storage.getItem(STORAGE_GEMINI_MODEL);
+  return sanitizeModelName(raw);
+}
+
+export function savePreferredGeminiModel(raw: string): string {
+  const clean = sanitizeModelName(raw);
+  const storage = getSafeStorage();
+  if (storage) {
+    storage.setItem(STORAGE_GEMINI_MODEL, clean);
+  }
+  return clean;
 }
 
 export function getUserApiKeys(): string[] {

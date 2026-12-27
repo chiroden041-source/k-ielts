@@ -14,14 +14,19 @@ import {
 } from './src/utils/prompts';
 import { safeJsonExtract, validateTopicSpec } from './src/utils/topicHelpers';
 
-import { maskApiKey, parseApiKeyLines } from './src/utils/apiKeys';
+import {
+  buildModelCandidateList,
+  DEFAULT_GEMINI_MODEL,
+  maskApiKey,
+  parseApiKeyLines,
+  sanitizeModelName,
+  shouldOmitThinkingConfig,
+} from './src/utils/apiKeys';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT || 3000);
-const PRIMARY_FLASH_MODELS = ['gemini-helium', 'gemini-2.5-flash'] as const;
-const FALLBACK_LITE_MODELS = ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite'] as const;
 const FAST_GENERATION_CONFIG = { thinking_level: 'minimal' as const };
 
 function parseAiJsonOrThrow(rawText: string): unknown {
@@ -102,6 +107,58 @@ function isInvalidKeyErrorLike(err: unknown): boolean {
   return status === 401 || status === 403 || /API_KEY_INVALID|PERMISSION_DENIED|invalid api key/i.test(raw);
 }
 
+function resolveRequestModels(req: express.Request): string[] {
+  const headerVal = req.headers['x-gemini-model'];
+  const rawHeader = Array.isArray(headerVal) ? headerVal[0] : typeof headerVal === 'string' ? headerVal : '';
+  const bodyModel = typeof req.body?.model === 'string' ? req.body.model : '';
+  const chosen = sanitizeModelName(bodyModel || rawHeader || DEFAULT_GEMINI_MODEL);
+  return buildModelCandidateList(chosen);
+}
+
+function isThinkingUnsupportedErrorLike(err: unknown): boolean {
+  const raw = err instanceof Error ? err.message : String(err);
+  const status =
+    err && typeof err === 'object' && 'status' in err && typeof (err as { status?: unknown }).status === 'number'
+      ? (err as { status: number }).status
+      : undefined;
+  return (
+    (status === 400 || /INVALID_ARGUMENT|400/i.test(raw)) &&
+    /thinking|thinking_level|thinking_budget|thinkingConfig|generation_config|Unknown name|not supported/i.test(raw)
+  );
+}
+
+async function createInteractionCompat(params: {
+  ai: GoogleGenAI;
+  model: string;
+  input: string | Array<{ type: 'text'; text: string } | { type: 'image'; mime_type: string; data: string }>;
+  system_instruction?: string;
+  response_format?: unknown;
+}) {
+  const basePayload = {
+    model: params.model,
+    input: params.input,
+    ...(params.system_instruction ? { system_instruction: params.system_instruction } : {}),
+    ...(params.response_format ? { response_format: params.response_format as never } : {}),
+    store: false as const,
+  };
+
+  if (shouldOmitThinkingConfig(params.model)) {
+    return params.ai.interactions.create(basePayload);
+  }
+
+  try {
+    return await params.ai.interactions.create({
+      ...basePayload,
+      generation_config: FAST_GENERATION_CONFIG,
+    });
+  } catch (err) {
+    if (isThinkingUnsupportedErrorLike(err)) {
+      return params.ai.interactions.create(basePayload);
+    }
+    throw err;
+  }
+}
+
 async function runInteractionWithFallback<TResponseFormat>(params: {
   req: express.Request;
   input: string | Array<{ type: 'text'; text: string } | { type: 'image'; mime_type: string; data: string }>;
@@ -118,62 +175,56 @@ async function runInteractionWithFallback<TResponseFormat>(params: {
     throw err;
   }
 
+  const candidateModels = resolveRequestModels(params.req);
   let sawQuota = false;
   let sawInvalidKey = false;
   let lastError: unknown = null;
 
-  const tiers: ReadonlyArray<readonly string[]> = [PRIMARY_FLASH_MODELS, FALLBACK_LITE_MODELS];
+  for (const model of candidateModels) {
+    let modelNotFoundEverywhere = false;
 
-  for (const tierModels of tiers) {
-    for (const model of tierModels) {
-      let modelNotFoundEverywhere = false;
-
-      for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
-        const ai = createAiClient(keys[keyIdx]);
-        try {
-          const interaction = await ai.interactions.create({
-            model,
-            input: params.input,
-            system_instruction: params.system_instruction,
-            generation_config: FAST_GENERATION_CONFIG,
-            store: false,
-            response_format: params.response_format as never,
-          });
-          return {
-            outputText: interaction.output_text ?? '',
-            usedModel: model,
-            usedKeyIndex: keyIdx,
-          };
-        } catch (err) {
-          lastError = err;
-          if (isModelNotFoundLike(err)) {
-            modelNotFoundEverywhere = true;
-            break;
-          }
-          if (isQuotaErrorLike(err)) {
-            sawQuota = true;
-            continue;
-          }
-          if (isInvalidKeyErrorLike(err)) {
-            sawInvalidKey = true;
-            continue;
-          }
-          throw err;
+    for (let keyIdx = 0; keyIdx < keys.length; keyIdx++) {
+      const ai = createAiClient(keys[keyIdx]);
+      try {
+        const interaction = await createInteractionCompat({
+          ai,
+          model,
+          input: params.input,
+          system_instruction: params.system_instruction,
+          response_format: params.response_format,
+        });
+        return {
+          outputText: interaction.output_text ?? '',
+          usedModel: model,
+          usedKeyIndex: keyIdx,
+        };
+      } catch (err) {
+        lastError = err;
+        if (isModelNotFoundLike(err)) {
+          modelNotFoundEverywhere = true;
+          break;
         }
+        if (isQuotaErrorLike(err)) {
+          sawQuota = true;
+          continue;
+        }
+        if (isInvalidKeyErrorLike(err)) {
+          sawInvalidKey = true;
+          continue;
+        }
+        throw err;
       }
-
-      if (modelNotFoundEverywhere) {
-        // Try next model alias in the same tier (e.g., gemini-helium -> gemini-2.5-flash)
-        continue;
-      }
-      // All keys were tried on the active model in this tier (likely quota/invalid); move to next tier
-      break;
     }
+
+    if (modelNotFoundEverywhere) {
+      continue;
+    }
+    break;
   }
 
   if (sawQuota) {
     const err = new Error(
-      `Đã thử hết ${keys.length} API Key (cả model Flash & Flash-Lite dự phòng) nhưng đều chạm giới hạn quota. Vui lòng thử lại sau ít phút hoặc thêm Key từ Gmail khác.`,
+      `Đã thử hết ${keys.length} API Key trên model ${candidateModels.join(' / ')} nhưng đều chạm giới hạn quota. Vui lòng thử lại sau ít phút hoặc thêm Key từ Gmail khác.`,
     );
     (err as Error & { status?: number; code?: string }).status = 429;
     (err as Error & { status?: number; code?: string }).code = 'QUOTA_EXHAUSTED';
@@ -798,16 +849,16 @@ async function startServer() {
         return;
       }
 
+      const modelsToTest = resolveRequestModels(req);
       const results = await Promise.all(
         keysToTest.map(async (key, index) => {
           const ai = createAiClient(key);
-          for (const model of PRIMARY_FLASH_MODELS) {
+          for (const model of modelsToTest) {
             try {
-              await ai.interactions.create({
+              await createInteractionCompat({
+                ai,
                 model,
                 input: 'Reply with OK.',
-                generation_config: FAST_GENERATION_CONFIG,
-                store: false,
               });
               return {
                 index,
