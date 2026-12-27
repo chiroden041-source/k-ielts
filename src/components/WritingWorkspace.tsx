@@ -24,7 +24,7 @@ import {
   getOverviewSample,
 } from '../utils/topicHelpers';
 import { gradeFullEssayWithAI, isRequestCancelledError } from '../utils/api';
-import { isApiKeyActionableError } from '../utils/apiKeys';
+import { advanceActiveKeyIndex, isApiKeyActionableError } from '../utils/apiKeys';
 import { StudyPanel } from './StudyPanel';
 import { LadybugLoadingBar } from './LadybugLoadingBar';
 import { useSmartProgress } from '../hooks/useSmartProgress';
@@ -189,7 +189,7 @@ export function WritingWorkspace({
     setGrading(false);
   };
 
-  const handleSubmitAndGrade = async () => {
+  const handleSubmitAndGrade = async (preferBackupModel = false) => {
     if (wordCount < 20) {
       setGradeError('Bài viết còn quá ngắn. Hãy viết ít nhất 20 từ trước khi nộp bài chấm 4 tiêu chí.');
       return;
@@ -210,6 +210,7 @@ export function WritingWorkspace({
         referenceSummary: buildReferenceSummary(),
         sourceImage: topic.sourceImage,
         signal: controller.signal,
+        preferBackupModel,
       });
       if (controller.signal.aborted) return;
       await gradeProgress.complete(350);
@@ -227,9 +228,17 @@ export function WritingWorkspace({
     } finally {
       if (gradeAbortRef.current === controller) {
         gradeAbortRef.current = null;
+        setGrading(false);
       }
-      setGrading(false);
     }
+  };
+
+  const handleRetryGradeFresh = () => {
+    gradeAbortRef.current?.abort();
+    gradeAbortRef.current = null;
+    gradeProgress.reset();
+    advanceActiveKeyIndex();
+    void handleSubmitAndGrade(true);
   };
 
   const criteria = feedback
@@ -406,6 +415,11 @@ export function WritingWorkspace({
               <LadybugLoadingBar
                 percent={gradeProgress.percent}
                 stageLabel={gradeProgress.label}
+                elapsedSec={gradeProgress.elapsedSec}
+                softTimeoutOpen={gradeProgress.softTimeoutPromptVisible}
+                onContinueWaiting={gradeProgress.acknowledgeSoftTimeout}
+                onRetryFresh={handleRetryGradeFresh}
+                onStopAll={handleCancelGrade}
                 onCancel={handleCancelGrade}
                 cancelLabel="Hủy chấm bài"
                 compact
@@ -426,7 +440,7 @@ export function WritingWorkspace({
                 {wordCount >= 20 && (
                   <button
                     type="button"
-                    onClick={handleSubmitAndGrade}
+                    onClick={() => void handleSubmitAndGrade(false)}
                     className="inline-flex items-center justify-center gap-1 px-2.5 py-1 rounded-md bg-white hover:bg-red-100 border border-red-300 text-red-900 text-xs font-bold shrink-0 whitespace-nowrap"
                   >
                     <RotateCcw className="w-3.5 h-3.5" />
@@ -454,7 +468,7 @@ export function WritingWorkspace({
               <button
                 type="button"
                 data-testid="grade-submit-btn"
-                onClick={handleSubmitAndGrade}
+                onClick={() => void handleSubmitAndGrade(false)}
                 className="inline-flex items-center justify-center gap-1.5 px-4 py-2.5 rounded-lg bg-[#b83b1a] hover:bg-[#9b3014] text-white text-xs sm:text-sm font-bold shadow-xs transition-colors"
               >
                 <Sparkles className="w-4 h-4" />

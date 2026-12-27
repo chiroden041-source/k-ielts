@@ -64,10 +64,32 @@ export function computeSmartProgress(
   };
 }
 
+export const SOFT_TIMEOUT_INTERVAL_SEC = 60;
+export const HARD_TIMEOUT_SEC = 300;
+
+export function computeNextSoftTimeoutSec(
+  elapsedSec: number,
+  intervalSec = SOFT_TIMEOUT_INTERVAL_SEC,
+): number {
+  return Math.floor(Math.max(0, elapsedSec) / intervalSec) * intervalSec + intervalSec;
+}
+
+export function shouldShowSoftTimeoutPrompt(
+  isLoading: boolean,
+  isFinishing: boolean,
+  elapsedSec: number,
+  nextPromptAtSec: number,
+): boolean {
+  return Boolean(isLoading && !isFinishing && elapsedSec >= nextPromptAtSec);
+}
+
 export interface SmartProgressState {
   percent: number;
   label: string;
+  elapsedSec: number;
+  softTimeoutPromptVisible: boolean;
   isFinishing: boolean;
+  acknowledgeSoftTimeout: () => void;
   /** Snaps progress to 100% · Hoàn tất! and waits holdMs (default 350ms) so the ladybug crosses the finish line */
   complete: (holdMs?: number) => Promise<void>;
   reset: () => void;
@@ -79,8 +101,11 @@ export function useSmartProgress(
 ): SmartProgressState {
   const [percent, setPercent] = useState<number>(START_PERCENT);
   const [label, setLabel] = useState<string>(() => SMART_PROGRESS_STAGES[mode][0].label);
+  const [elapsedSec, setElapsedSec] = useState<number>(0);
+  const [nextPromptAtSec, setNextPromptAtSec] = useState<number>(SOFT_TIMEOUT_INTERVAL_SEC);
   const [isFinishing, setIsFinishing] = useState<boolean>(false);
   const finishingRef = useRef<boolean>(false);
+  const elapsedSecRef = useRef<number>(0);
   const finishTimerRef = useRef<number | null>(null);
 
   const clearFinishTimer = useCallback(() => {
@@ -93,10 +118,17 @@ export function useSmartProgress(
   const reset = useCallback(() => {
     clearFinishTimer();
     finishingRef.current = false;
+    elapsedSecRef.current = 0;
     setIsFinishing(false);
-    setPercent(START_PERCENT);
+    setElapsedSec(0);
+    setNextPromptAtSec(SOFT_TIMEOUT_INTERVAL_SEC);
+    setPercent(0);
     setLabel(SMART_PROGRESS_STAGES[mode][0].label);
   }, [clearFinishTimer, mode]);
+
+  const acknowledgeSoftTimeout = useCallback(() => {
+    setNextPromptAtSec(computeNextSoftTimeoutSec(elapsedSecRef.current));
+  }, []);
 
   useEffect(() => {
     return () => {
@@ -107,6 +139,9 @@ export function useSmartProgress(
   useEffect(() => {
     if (!isLoading) {
       if (!finishingRef.current) {
+        elapsedSecRef.current = 0;
+        setElapsedSec(0);
+        setNextPromptAtSec(SOFT_TIMEOUT_INTERVAL_SEC);
         setPercent(START_PERCENT);
         setLabel(SMART_PROGRESS_STAGES[mode][0].label);
       }
@@ -114,7 +149,10 @@ export function useSmartProgress(
     }
 
     finishingRef.current = false;
+    elapsedSecRef.current = 0;
     setIsFinishing(false);
+    setElapsedSec(0);
+    setNextPromptAtSec(SOFT_TIMEOUT_INTERVAL_SEC);
     const start = Date.now();
     const initial = computeSmartProgress(0, mode);
     setPercent(initial.percent);
@@ -122,7 +160,11 @@ export function useSmartProgress(
 
     const id = window.setInterval(() => {
       if (finishingRef.current) return;
-      const next = computeSmartProgress(Date.now() - start, mode);
+      const elapsedMs = Date.now() - start;
+      const sec = Math.max(0, Math.floor(elapsedMs / 1000));
+      elapsedSecRef.current = sec;
+      setElapsedSec(sec);
+      const next = computeSmartProgress(elapsedMs, mode);
       setPercent((prev) => (next.percent > prev ? next.percent : prev));
       setLabel(next.label);
     }, 120);
@@ -149,5 +191,21 @@ export function useSmartProgress(
     [clearFinishTimer],
   );
 
-  return { percent, label, isFinishing, complete, reset };
+  const softTimeoutPromptVisible = shouldShowSoftTimeoutPrompt(
+    isLoading,
+    isFinishing,
+    elapsedSec,
+    nextPromptAtSec,
+  );
+
+  return {
+    percent,
+    label,
+    elapsedSec,
+    softTimeoutPromptVisible,
+    isFinishing,
+    acknowledgeSoftTimeout,
+    complete,
+    reset,
+  };
 }

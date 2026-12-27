@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { BookOpen, FolderOpen, ImagePlus, KeyRound, RotateCcw, Sparkles, Upload } from 'lucide-react';
 import type { TopicSpec } from '../types/topic';
 import { generateTopicFromAI, isRequestCancelledError } from '../utils/api';
-import { isApiKeyActionableError } from '../utils/apiKeys';
+import { advanceActiveKeyIndex, isApiKeyActionableError } from '../utils/apiKeys';
 import { compressImageToDataUrl } from '../utils/imageUtils';
 import { LadybugLoadingBar } from './LadybugLoadingBar';
 import { useSmartProgress } from '../hooks/useSmartProgress';
@@ -79,7 +79,7 @@ export function EmptyWorkspace({
     setLoading(false);
   };
 
-  const handleGenerate = async () => {
+  const handleGenerate = async (preferBackupModel = false) => {
     if (!prompt.trim() && !imageBase64) {
       setError('Hãy nhập đề bài IELTS hoặc dán/tải ảnh biểu đồ, quy trình hay bản đồ để bắt đầu.');
       return;
@@ -96,6 +96,7 @@ export function EmptyWorkspace({
         imageBase64: imageBase64 || undefined,
         imageMimeType: imageBase64 ? imageMimeType : undefined,
         signal: controller.signal,
+        preferBackupModel,
       });
       if (controller.signal.aborted) return;
       const compressedSourceImage = imageBase64
@@ -120,9 +121,17 @@ export function EmptyWorkspace({
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
+        setLoading(false);
       }
-      setLoading(false);
     }
+  };
+
+  const handleRetryFresh = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    progress.reset();
+    advanceActiveKeyIndex();
+    void handleGenerate(true);
   };
 
   return (
@@ -227,7 +236,7 @@ export function EmptyWorkspace({
                 <button
                   type="button"
                   data-testid="empty-retry-btn"
-                  onClick={handleGenerate}
+                  onClick={() => void handleGenerate(false)}
                   className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-white hover:bg-red-100 border border-red-300 text-red-900 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
@@ -253,6 +262,11 @@ export function EmptyWorkspace({
           <LadybugLoadingBar
             percent={progress.percent}
             stageLabel={progress.label}
+            elapsedSec={progress.elapsedSec}
+            softTimeoutOpen={progress.softTimeoutPromptVisible}
+            onContinueWaiting={progress.acknowledgeSoftTimeout}
+            onRetryFresh={handleRetryFresh}
+            onStopAll={handleCancel}
             onCancel={handleCancel}
             cancelLabel="Hủy tạo mô hình"
             testId="empty-ladybug-loader"
@@ -284,7 +298,7 @@ export function EmptyWorkspace({
             <button
               type="button"
               data-testid="empty-generate-btn"
-              onClick={handleGenerate}
+              onClick={() => void handleGenerate(false)}
               className="inline-flex items-center justify-center gap-2 px-6 py-3 rounded-xl bg-[#b83b1a] hover:bg-[#9b3014] text-white text-sm font-extrabold shadow-xs transition-colors whitespace-nowrap"
             >
               <Upload className="w-4 h-4" />

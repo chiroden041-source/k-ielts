@@ -55,7 +55,7 @@ import {
   validateTopicSpec,
 } from './utils/topicHelpers';
 import { isRequestCancelledError, resculptTopicWithAI } from './utils/api';
-import { getUserApiKeys, isApiKeyActionableError } from './utils/apiKeys';
+import { advanceActiveKeyIndex, getUserApiKeys, isApiKeyActionableError } from './utils/apiKeys';
 import { downloadStudyFlashcard } from './utils/snapshotCard';
 import { UniversalScene3D } from './components/UniversalScene3D';
 import { ChartVisualizer } from './components/ChartVisualizer';
@@ -568,8 +568,8 @@ export default function App() {
     setResculptStatusBanner(null);
   };
 
-  const handleAutoResculpt = async () => {
-    if (!activeTopic || resculptLoading || isChartMode(activeTopic.mode)) return;
+  const handleAutoResculpt = async (opts?: { preferBackupModel?: boolean; forceRestart?: boolean }) => {
+    if (!activeTopic || (!opts?.forceRestart && resculptLoading) || isChartMode(activeTopic.mode)) return;
     const topicSnapshot = activeTopic;
     const hasImage = Boolean(topicSnapshot.sourceImage);
 
@@ -592,7 +592,11 @@ export default function App() {
     });
 
     try {
-      const result = await resculptTopicWithAI({ topic: topicSnapshot, signal: controller.signal });
+      const result = await resculptTopicWithAI({
+        topic: topicSnapshot,
+        signal: controller.signal,
+        preferBackupModel: opts?.preferBackupModel,
+      });
       if (controller.signal.aborted) return;
       await resculptProgress.complete(350);
       if (controller.signal.aborted) return;
@@ -617,14 +621,18 @@ export default function App() {
         setResculptStatusBanner((curr) => (curr?.kind === 'success' ? null : curr));
       }, 6000);
     } catch (err) {
-      // Revert snapshot slot if audit failed or was cancelled without modifying the topic
-      setPrevious3DSnapshots((prev) => {
-        const next = { ...prev };
-        delete next[topicSnapshot.id];
-        return next;
-      });
+      if (resculptAbortRef.current === controller) {
+        // Revert snapshot slot if audit failed or was cancelled without modifying the topic
+        setPrevious3DSnapshots((prev) => {
+          const next = { ...prev };
+          delete next[topicSnapshot.id];
+          return next;
+        });
+      }
       if (isRequestCancelledError(err) || controller.signal.aborted) {
-        setResculptStatusBanner(null);
+        if (resculptAbortRef.current === controller) {
+          setResculptStatusBanner(null);
+        }
         return;
       }
       const msg = err instanceof Error ? err.message : 'Không thể tự động nặn lại mô hình 3D.';
@@ -636,9 +644,17 @@ export default function App() {
     } finally {
       if (resculptAbortRef.current === controller) {
         resculptAbortRef.current = null;
+        setResculptLoading(false);
       }
-      setResculptLoading(false);
     }
+  };
+
+  const handleRetryResculptFresh = () => {
+    resculptAbortRef.current?.abort();
+    resculptAbortRef.current = null;
+    resculptProgress.reset();
+    advanceActiveKeyIndex();
+    void handleAutoResculpt({ preferBackupModel: true, forceRestart: true });
   };
 
   const handleUndoResculpt = () => {
@@ -773,7 +789,7 @@ export default function App() {
                 <button
                   type="button"
                   disabled={resculptLoading}
-                  onClick={handleAutoResculpt}
+                  onClick={() => void handleAutoResculpt()}
                   title={
                     activeTopic.sourceImage
                       ? 'AI tự xem ảnh đề gốc để phát hiện lỗi và nặn lại mô hình 3D ngay lập tức'
@@ -1019,6 +1035,11 @@ export default function App() {
           <LadybugLoadingBar
             percent={resculptProgress.percent}
             stageLabel={resculptProgress.label}
+            elapsedSec={resculptProgress.elapsedSec}
+            softTimeoutOpen={resculptProgress.softTimeoutPromptVisible}
+            onContinueWaiting={resculptProgress.acknowledgeSoftTimeout}
+            onRetryFresh={handleRetryResculptFresh}
+            onStopAll={handleCancelResculpt}
             onCancel={handleCancelResculpt}
             cancelLabel="Hủy nặn lại 3D"
             compact
@@ -1044,7 +1065,7 @@ export default function App() {
             <div className="flex items-center gap-1.5 shrink-0">
               <button
                 type="button"
-                onClick={handleAutoResculpt}
+                onClick={() => void handleAutoResculpt()}
                 className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-red-300 bg-white hover:bg-red-100 text-red-900 text-[11px] font-bold shrink-0 whitespace-nowrap"
               >
                 <RotateCcw className="w-3 h-3" />

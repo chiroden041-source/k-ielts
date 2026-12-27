@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   ApiKeyConfigError,
   buildModelCandidateList,
+  classifyGeminiModelTier,
   DEFAULT_GEMINI_MODEL,
   getActiveKeyIndex,
   getPreferredGeminiModel,
@@ -14,6 +15,7 @@ import {
   orderKeysFromActive,
   parseApiKeyLines,
   QuotaExhaustedError,
+  rankAndFilterAvailableModels,
   sanitizeModelName,
   savePreferredGeminiModel,
   saveUserApiKeys,
@@ -168,3 +170,50 @@ test('quota and API key error helpers classify QuotaExhaustedError and 429/403 m
   assert.equal(isApiKeyActionableError(new Error('API_KEY_INVALID from server')), true);
   assert.equal(isApiKeyActionableError(new Error('JSON bị cắt cụt')), false);
 });
+
+test('rankAndFilterAvailableModels filters generateContent models and prioritizes standard Flash/Pro over Lite', () => {
+  assert.equal(classifyGeminiModelTier('gemini-3.5-flash'), 'flash');
+  assert.equal(classifyGeminiModelTier('gemini-2.5-pro'), 'pro');
+  assert.equal(classifyGeminiModelTier('gemini-3.5-flash-lite'), 'lite');
+
+  const ranked = rankAndFilterAvailableModels([
+    {
+      name: 'models/text-embedding-004',
+      supportedGenerationMethods: ['embedContent'],
+    },
+    {
+      name: 'models/gemini-2.5-flash-preview-tts',
+      supportedGenerationMethods: ['generateContent'],
+    },
+    {
+      name: 'models/gemini-3.5-flash-lite',
+      displayName: 'Gemini 3.5 Flash-Lite',
+      supportedGenerationMethods: ['generateContent', 'countTokens'],
+    },
+    {
+      name: 'models/gemini-2.5-pro',
+      displayName: 'Gemini 2.5 Pro',
+      supportedGenerationMethods: ['generateContent'],
+    },
+    {
+      name: 'models/gemini-2.5-flash',
+      displayName: 'Gemini 2.5 Flash',
+      supportedGenerationMethods: ['generateContent'],
+    },
+    {
+      name: 'models/gemini-3.5-flash',
+      displayName: 'Gemini 3.5 Flash',
+      supportedGenerationMethods: ['generateContent'],
+    },
+  ]);
+
+  assert.deepEqual(
+    ranked.map((m) => m.id),
+    ['gemini-3.5-flash', 'gemini-2.5-flash', 'gemini-2.5-pro', 'gemini-3.5-flash-lite'],
+  );
+  assert.equal(ranked[0].recommended, true);
+  assert.equal(ranked[0].badge, 'Khuyên dùng 3D');
+  assert.equal(ranked[2].tier, 'pro');
+  assert.equal(ranked[3].tier, 'lite');
+});
+

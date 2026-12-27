@@ -9,11 +9,15 @@ import {
   ApiKeyConfigError,
   buildModelCandidateList,
   DEFAULT_GEMINI_MODEL,
+  type DiscoveredGeminiModel,
   getPreferredGeminiModel,
   getResolvedApiKeys,
   getUserApiKeys,
   maskApiKey,
+  parseApiKeyLines,
   QuotaExhaustedError,
+  rankAndFilterAvailableModels,
+  type RawGeminiModelEntry,
   sanitizeModelName,
   setActiveKeyIndex,
   shouldOmitThinkingConfig,
@@ -26,9 +30,15 @@ import {
   RESCULPT_SYSTEM_PROMPT,
   UNIVERSAL_3D_SYSTEM_PROMPT,
 } from './prompts';
-import { safeJsonExtract, validateTopicSpec } from './topicHelpers';
+import {
+  assessGeneratedTopicQuality,
+  isPromptLikelyMap,
+  safeJsonExtract,
+  validateTopicSpec,
+} from './topicHelpers';
 
-export const DEFAULT_AI_TIMEOUT_MS = 60_000;
+export const SOFT_AI_TIMEOUT_MS = 60_000;
+export const DEFAULT_AI_TIMEOUT_MS = 300_000;
 
 export class RequestCancelledError extends Error {
   constructor(message = 'Đã hủy yêu cầu.') {
@@ -45,6 +55,7 @@ interface FetchJsonOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   fallbackError: string;
+  preferBackupModel?: boolean;
 }
 
 class StaticHostNoBackendError extends Error {
@@ -54,10 +65,13 @@ class StaticHostNoBackendError extends Error {
   }
 }
 
-function buildApiHeaders(): Record<string, string> {
+function buildApiHeaders(preferBackupModel = false): Record<string, string> {
+  const preferred = getPreferredGeminiModel();
+  const effectiveModel =
+    preferBackupModel && preferred !== DEFAULT_GEMINI_MODEL ? DEFAULT_GEMINI_MODEL : preferred;
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
-    'X-Gemini-Model': getPreferredGeminiModel(),
+    'X-Gemini-Model': effectiveModel,
   };
   const resolved = getResolvedApiKeys();
   if (resolved.keys.length > 0 && (resolved.source === 'localStorage' || resolved.source === 'env')) {
@@ -115,7 +129,7 @@ export async function fetchJsonWithTimeout<T>(
   try {
     const res = await fetch(url, {
       method: 'POST',
-      headers: buildApiHeaders(),
+      headers: buildApiHeaders(options.preferBackupModel),
       body: JSON.stringify(payload),
       signal,
     });
@@ -271,6 +285,7 @@ async function callGeminiDirectRestWithFallback(params: {
   systemInstruction: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  preferBackupModel?: boolean;
 }): Promise<unknown> {
   const resolved = getResolvedApiKeys();
   if (resolved.keys.length === 0) {
@@ -279,7 +294,11 @@ async function callGeminiDirectRestWithFallback(params: {
     );
   }
 
-  const candidateModels = buildModelCandidateList(getPreferredGeminiModel());
+  const baseModels = buildModelCandidateList(getPreferredGeminiModel());
+  const candidateModels =
+    params.preferBackupModel && baseModels.length > 1
+      ? [...baseModels.slice(1), baseModels[0]]
+      : baseModels;
   let sawQuota = false;
   let sawInvalid = false;
   let lastMessage = '';
@@ -484,11 +503,97 @@ export async function checkGeminiKeys(keys: string[], modelOverride?: string): P
   }
 }
 
+export interface AvailableModelsScanResult {
+  models: DiscoveredGeminiModel[];
+  testedKeyMasked: string;
+}
+
+export async function fetchAvailableGeminiModels(
+  keysOverride?: string[],
+): Promise<AvailableModelsScanResult> {
+  const overrideList = Array.isArray(keysOverride)
+    ? parseApiKeyLines(keysOverride.join('\n'))
+    : [];
+  const resolved = getResolvedApiKeys();
+  const browserKeys =
+    overrideList.length > 0
+      ? overrideList
+      : resolved.source === 'localStorage' ||
+          (resolved.source === 'env' &&
+            Boolean(
+              (import.meta as unknown as { env?: Record<string, string> })?.env?.VITE_GEMINI_API_KEY,
+            ))
+        ? resolved.keys
+        : [];
+
+  if (browserKeys.length > 0) {
+    let lastErrorMsg = 'Không thể quét danh sách model từ Gemini API.';
+    let sawInvalid = false;
+
+    for (const key of browserKeys) {
+      const endpoint = `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}&pageSize=100`;
+      const res = await fetch(endpoint, { method: 'GET' });
+      const data = (await res.json().catch(() => null)) as {
+        models?: RawGeminiModelEntry[];
+        error?: { message?: string };
+      } | null;
+
+      if (res.ok && data) {
+        return {
+          models: rankAndFilterAvailableModels(Array.isArray(data.models) ? data.models : []),
+          testedKeyMasked: maskApiKey(key),
+        };
+      }
+
+      const msg = data?.error?.message || `HTTP ${res.status}`;
+      lastErrorMsg = msg;
+      if (res.status === 401 || res.status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
+        sawInvalid = true;
+        continue;
+      }
+      if (res.status === 429) {
+        continue;
+      }
+    }
+
+    if (sawInvalid) {
+      throw new ApiKeyConfigError(
+        'API Key không hợp lệ hoặc không có quyền quét danh sách model. Hãy kiểm tra lại key.',
+      );
+    }
+    throw new Error(lastErrorMsg);
+  }
+
+  try {
+    const data = await fetchJsonWithTimeout<AvailableModelsScanResult>(
+      '/api/gemini/list-models',
+      { keys: overrideList },
+      {
+        timeoutMs: 25_000,
+        fallbackError: 'Không thể quét danh sách model khả dụng lúc này.',
+      },
+    );
+    return {
+      models: Array.isArray(data.models) ? data.models : [],
+      testedKeyMasked: data.testedKeyMasked ?? '',
+    };
+  } catch (err) {
+    if (err instanceof StaticHostNoBackendError) {
+      throw new ApiKeyConfigError(
+        'Vui lòng nhập ít nhất 1 Gemini API Key vào ô bên dưới trước khi bấm quét model khả dụng.',
+      );
+    }
+    throw err;
+  }
+}
+
 export interface GenerateTopicPayload {
   prompt: string;
+  categoryHint?: string;
   imageBase64?: string;
   imageMimeType?: string;
   signal?: AbortSignal;
+  preferBackupModel?: boolean;
 }
 
 export async function generateTopicFromAI(payload: GenerateTopicPayload): Promise<TopicSpec> {
@@ -505,12 +610,14 @@ export async function generateTopicFromAI(payload: GenerateTopicPayload): Promis
       '/api/gemini/generate-topic',
       {
         prompt: payload.prompt,
+        categoryHint: payload.categoryHint,
         imageBase64,
         imageMimeType,
       },
       {
         signal: payload.signal,
         timeoutMs: DEFAULT_AI_TIMEOUT_MS,
+        preferBackupModel: payload.preferBackupModel,
         fallbackError: 'Không thể tạo bài học từ AI. Vui lòng thử lại.',
       },
     );
@@ -521,25 +628,71 @@ export async function generateTopicFromAI(payload: GenerateTopicPayload): Promis
   } catch (err) {
     if (!(err instanceof StaticHostNoBackendError)) throw err;
 
-    const parts: DirectRestPart[] = [];
-    if (imageBase64) {
+    const expectMap = isPromptLikelyMap(payload.prompt, payload.categoryHint);
+
+    const buildDirectParts = (extraInstruction?: string): DirectRestPart[] => {
+      const parts: DirectRestPart[] = [];
+      if (imageBase64) {
+        parts.push({
+          inline_data: {
+            mime_type: imageMimeType || 'image/jpeg',
+            data: imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, ''),
+          },
+        });
+      }
+      const mapGuidance = expectMap
+        ? '\nLƯU Ý BẮT BUỘC: Đề bài này là dạng BẢN ĐỒ (Maps). BẮT BUỘC trả về "mode": "map", "category": "maps", "theme.groundShape": "map", "mapYears", "envParts" địa hình, "paths" đường đi, "mapLabels" riêng từng khu vực và "steps" có "mapStage": "before" | "after" | "both" với 10–18 công trình/đạo cụ 3D chi tiết (tuyệt đối KHÔNG xuất linear đĩa tròn hay 1 khối hộp trơn!).'
+        : '';
+      const baseText = payload.prompt.trim()
+        ? `Đề bài IELTS: ${payload.prompt.trim()}\nHãy phân tích kỹ ${imageBase64 ? 'ảnh sơ đồ đính kèm và đề bài' : 'đề bài'} để tự dựng mô hình 3D Universal JSON.${mapGuidance}`
+        : `Hãy phân tích kỹ ảnh sơ đồ IELTS đính kèm để trích xuất đề bài và tự dựng mô hình 3D Universal JSON.${mapGuidance}`;
+
       parts.push({
-        inline_data: {
-          mime_type: imageMimeType || 'image/jpeg',
-          data: imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, ''),
-        },
+        text: extraInstruction ? `${baseText}\n\n${extraInstruction}` : baseText,
       });
-    }
-    parts.push({
-      text: payload.prompt.trim()
-        ? `Đề bài IELTS: ${payload.prompt.trim()}\nHãy phân tích kỹ ${imageBase64 ? 'ảnh sơ đồ đính kèm và đề bài' : 'đề bài'} để tự dựng mô hình 3D Universal JSON.`
-        : 'Hãy phân tích kỹ ảnh sơ đồ IELTS đính kèm để trích xuất đề bài và tự dựng mô hình 3D Universal JSON.',
-    });
-    const parsed = (await callGeminiDirectRestWithFallback({
-      parts,
+      return parts;
+    };
+
+    let parsed = (await callGeminiDirectRestWithFallback({
+      parts: buildDirectParts(),
       systemInstruction: UNIVERSAL_3D_SYSTEM_PROMPT,
       signal: payload.signal,
+      preferBackupModel: payload.preferBackupModel,
     })) as Record<string, unknown>;
+
+    const aiDetectedMap =
+      expectMap ||
+      String(parsed?.mode ?? '').toLowerCase() === 'map' ||
+      String(parsed?.category ?? '').toLowerCase() === 'maps';
+
+    let quality = assessGeneratedTopicQuality(parsed, aiDetectedMap);
+    if (!quality.ok) {
+      try {
+        const retryParsed = (await callGeminiDirectRestWithFallback({
+          parts: buildDirectParts(quality.retryInstruction),
+          systemInstruction: UNIVERSAL_3D_SYSTEM_PROMPT,
+          signal: payload.signal,
+          preferBackupModel: payload.preferBackupModel,
+        })) as Record<string, unknown>;
+        parsed = retryParsed;
+        quality = assessGeneratedTopicQuality(retryParsed, aiDetectedMap);
+      } catch (retryErr) {
+        if (expectMap && (quality.reason === 'missing_map_mode' || quality.reason === 'missing_map_stages')) {
+          throw retryErr;
+        }
+      }
+    }
+
+    if (
+      aiDetectedMap &&
+      !quality.ok &&
+      (quality.reason === 'missing_map_mode' || quality.reason === 'missing_map_stages')
+    ) {
+      throw new Error(
+        `${quality.message} Hãy bấm "Thử lại" hoặc mở "🔑 API Key" -> "Quét model khả dụng" để chọn model Flash/Pro mạnh hơn.`,
+      );
+    }
+
     return validateTopicSpec({
       ...parsed,
       id: `custom-${Date.now()}`,
@@ -554,6 +707,7 @@ export interface GradeSentencePayload {
   stepVi: string;
   userSentence: string;
   signal?: AbortSignal;
+  preferBackupModel?: boolean;
 }
 
 export async function gradeSentenceWithAI(payload: GradeSentencePayload): Promise<GradeFeedback> {
@@ -569,6 +723,7 @@ export async function gradeSentenceWithAI(payload: GradeSentencePayload): Promis
       {
         signal: payload.signal,
         timeoutMs: DEFAULT_AI_TIMEOUT_MS,
+        preferBackupModel: payload.preferBackupModel,
         fallbackError: 'Không thể chấm câu ngay lúc này. Vui lòng thử lại.',
       },
     );
@@ -586,6 +741,7 @@ export async function gradeSentenceWithAI(payload: GradeSentencePayload): Promis
       ],
       systemInstruction: GRADER_SYSTEM_PROMPT,
       signal: payload.signal,
+      preferBackupModel: payload.preferBackupModel,
     });
     return parsed as GradeFeedback;
   }
@@ -597,6 +753,7 @@ export interface GradeOverviewPayload {
   overviewHints: string[];
   userOverview: string;
   signal?: AbortSignal;
+  preferBackupModel?: boolean;
 }
 
 export async function gradeOverviewWithAI(
@@ -614,6 +771,7 @@ export async function gradeOverviewWithAI(
       {
         signal: payload.signal,
         timeoutMs: DEFAULT_AI_TIMEOUT_MS,
+        preferBackupModel: payload.preferBackupModel,
         fallbackError: 'Không thể chấm Overview ngay lúc này. Vui lòng thử lại.',
       },
     );
@@ -631,6 +789,7 @@ export async function gradeOverviewWithAI(
       ],
       systemInstruction: OVERVIEW_GRADER_PROMPT,
       signal: payload.signal,
+      preferBackupModel: payload.preferBackupModel,
     });
     return parsed as OverviewGradeFeedback;
   }
@@ -639,6 +798,7 @@ export async function gradeOverviewWithAI(
 export interface ResculptPayload {
   topic: TopicSpec;
   signal?: AbortSignal;
+  preferBackupModel?: boolean;
 }
 
 export async function resculptTopicWithAI(payload: ResculptPayload): Promise<ResculptResult> {
@@ -681,6 +841,7 @@ export async function resculptTopicWithAI(payload: ResculptPayload): Promise<Res
       {
         signal: payload.signal,
         timeoutMs: DEFAULT_AI_TIMEOUT_MS,
+        preferBackupModel: payload.preferBackupModel,
         fallbackError: 'Không thể nặn lại mô hình 3D lúc này. Vui lòng thử lại.',
       },
     );
@@ -715,6 +876,7 @@ export async function resculptTopicWithAI(payload: ResculptPayload): Promise<Res
       parts,
       systemInstruction: RESCULPT_SYSTEM_PROMPT,
       signal: payload.signal,
+      preferBackupModel: payload.preferBackupModel,
     });
     return parsed as ResculptResult;
   }
@@ -728,6 +890,7 @@ export interface GradeFullEssayPayload {
   referenceSummary?: string;
   sourceImage?: string;
   signal?: AbortSignal;
+  preferBackupModel?: boolean;
 }
 
 export async function gradeFullEssayWithAI(
@@ -753,6 +916,7 @@ export async function gradeFullEssayWithAI(
       {
         signal: payload.signal,
         timeoutMs: DEFAULT_AI_TIMEOUT_MS,
+        preferBackupModel: payload.preferBackupModel,
         fallbackError: 'Không thể chấm toàn bài ngay lúc này. Vui lòng thử lại.',
       },
     );
@@ -779,6 +943,7 @@ export async function gradeFullEssayWithAI(
       parts,
       systemInstruction: FULL_ESSAY_GRADER_PROMPT,
       signal: payload.signal,
+      preferBackupModel: payload.preferBackupModel,
     });
     return parsed as FullEssayFeedback;
   }

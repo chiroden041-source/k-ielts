@@ -1,9 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  computeNextSoftTimeoutSec,
   computeSmartProgress,
   getStageLabelForPercent,
+  HARD_TIMEOUT_SEC,
+  shouldShowSoftTimeoutPrompt,
   SMART_PROGRESS_STAGES,
+  SOFT_TIMEOUT_INTERVAL_SEC,
 } from '../hooks/useSmartProgress';
 
 test('computeSmartProgress increases monotonically and stays bounded between 4% and 94%', () => {
@@ -43,4 +47,21 @@ test('resculpt and grade modes map through all 3 stages cleanly', () => {
   assert.equal(getStageLabelForPercent(50, 'grade'), 'Đánh giá 4 tiêu chí...');
   assert.equal(getStageLabelForPercent(85, 'grade'), 'Viết bài mẫu nâng band...');
   assert.equal(getStageLabelForPercent(100, 'grade'), 'Hoàn tất!');
+});
+
+test('soft-timeout helpers schedule 60s -> 120s -> 180s milestones up to 300s ceiling and dismiss on finish', () => {
+  assert.equal(SOFT_TIMEOUT_INTERVAL_SEC, 60);
+  assert.equal(HARD_TIMEOUT_SEC, 300);
+
+  assert.equal(computeNextSoftTimeoutSec(60), 120);
+  assert.equal(computeNextSoftTimeoutSec(64), 120);
+  assert.equal(computeNextSoftTimeoutSec(120), 180);
+
+  assert.equal(shouldShowSoftTimeoutPrompt(true, false, 59, 60), false);
+  assert.equal(shouldShowSoftTimeoutPrompt(true, false, 60, 60), true);
+  assert.equal(shouldShowSoftTimeoutPrompt(true, false, 64, 120), false);
+  assert.equal(shouldShowSoftTimeoutPrompt(true, false, 120, 120), true);
+  // Auto-dismisses immediately once API succeeds and bar enters finishing state
+  assert.equal(shouldShowSoftTimeoutPrompt(true, true, 64, 60), false);
+  assert.equal(shouldShowSoftTimeoutPrompt(false, false, 64, 60), false);
 });

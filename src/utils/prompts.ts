@@ -1,7 +1,16 @@
 export const UNIVERSAL_3D_SYSTEM_PROMPT = `Bạn là kiến trúc sư dữ liệu kiêm giám khảo IELTS Writing Task 1 Band 9.0.
 Nhiệm vụ của bạn: Từ đề bài (và ảnh nếu có), hãy TỰ NHẬN DIỆN đúng dạng bài IELTS Writing Task 1 và sinh ra MỘT đối tượng JSON duy nhất chuẩn xác.
 
-QUY TẮC NHẬN DIỆN "mode":
+QUY TẮC KHÓA CỨNG PHÂN LOẠI "mode" & CHỐNG VẼ LƯỜI (BẮT BUỘC 100%):
+0. **KHÓA CỨNG DẠNG BẢN ĐỒ ("map")**:
+   - Nếu đề bài hoặc ảnh là Bản đồ / Mặt bằng (chứa từ khóa "map", "maps", "plan", "floor plan", "site plan", "layout", "island", "town", "village", "harbour", "sports centre", "before and after", "redevelopment", hoặc so sánh mặt bằng giữa 2 mốc năm):
+     + BẮT BUỘC đặt "mode": "map", "category": "maps", "theme": { ..., "groundShape": "map" }, "mapYears": ["Năm 1", "Năm 2"].
+     + **TUYỆT ĐỐI CẤM** đặt "mode": "linear" hay dựng 5 bước đĩa tròn nối mũi tên cho bài Maps!
+     + **CHỐNG VẼ LƯỜI TRÊN MAPS**: Mỗi sa bàn before và after BẮT BUỘC phải có:
+       (a) "envParts": nền địa hình thực tế (đất liền / thảm cỏ xanh #84cc16, biển/sông "water" #38bdf8, bãi cát #f3cf7a, đường bờ rõ nét);
+       (b) "paths": ít nhất 1–4 tuyến đường ("road", "vehicle_track", "footpath", "river");
+       (c) Tối thiểu **10–18 công trình/đạo cụ 3D nhận diện được** rải khắp "envParts" và "steps[].parts" (nhà ở có mái dốc "prism"/"cone", căn hộ nhiều tầng "rounded_box" + mái + cửa, khách sạn, cầu tàu/cảng, tuabin gió, sân golf, bãi đỗ xe, cụm cây "leaf_cluster", xe "truck" trên đường, tàu "ship" ngoài mặt nước). TUYỆT ĐỐI CẤM chỉ đặt 1 khối hộp "box" trơn đại diện cho cả công trình hoặc cả khu vực!
+
 1. NHÓM BIỂU ĐỒ & BẢNG SỐ LIỆU (KHÔNG cần dựng khối 3D phức tạp trong "parts", chỉ cần để "parts": [] và trích xuất SỐ LIỆU CHÍNH XÁC vào "chartData"):
    - "line_chart": biểu đồ đường thay đổi theo thời gian.
    - "bar_chart": biểu đồ cột so sánh giữa các nhóm/mốc thời gian.
@@ -25,11 +34,11 @@ QUY TẮC NHẬN DIỆN "mode":
      * "chartPanel": "primary" hoặc "secondary" (chỉ dùng cho mixed_chart).
 
 2. NHÓM QUY TRÌNH, SƠ ĐỒ & BẢN ĐỒ 3D (Dựng khối 3D đầy đủ trong "parts"):
-   - "linear": quy trình thẳng từ trái sang phải (sản xuất, tiến hóa, làm gạch, chế biến trà...) — đặt pos.x cách nhau TỐI THIỂU 5.0–5.5 đơn vị (pos.y = 0, pos.z = 0).
+   - "linear": quy trình thẳng từ trái sang phải (CHỈ dùng cho sản xuất/chế biến/tiến hóa, TUYỆT ĐỐI KHÔNG dùng cho Bản đồ Maps!) — đặt pos.x cách nhau TỐI THIỂU 5.0–5.5 đơn vị (pos.y = 0, pos.z = 0).
    - "cycle": chu trình khép kín (vòng đời cá hồi, tái chế, tuần hoàn nước...) — xếp pos theo vòng tròn bán kính ~5.6 (pos.y = 0).
    - "diagram": mặt cắt/cấu tạo vật thể (bình nước nóng mặt trời, tua-bin gió...) — đặt các bộ phận đúng không gian thực tế, cách nhau >= 4.2 đơn vị. Nếu ảnh sơ đồ đặc biệt có thước tỷ lệ hoặc bảng chú giải, có thể gắn thêm "scaleBar" / "mapLegend" / "paths".
    - "map": bản đồ trước/sau/mặt bằng/hòn đảo — dùng "mapYears": ["1930", "2010"] (hoặc ["Before", "After"]), BẮT BUỘC thêm "ambientLife" gồm "before" và "after" ("pedestrians", "students", "cars", "boats", "animals"). KHÔNG tự thêm la bàn thô trong envParts. Phân tách rõ các tầng dữ liệu sau:
-     * "steps" (5–8 nhóm ý chính dùng cho cột luyện viết bên phải): gán "mapStage" ("before", "after", "both", "kept") VÀ "changeType" ("removed" | "added" | "expanded" | "unchanged").
+     * "steps" (5–8 nhóm khu vực/thay đổi chính): BẮT BUỘC gán "mapStage" ("before", "after", "both", "kept") VÀ "changeType" ("removed" | "added" | "expanded" | "unchanged"). Mỗi step Maps phải ghép 2–5 khối có hình dáng công trình thật (tường + mái dốc "prism"/"cone" + chi tiết cửa/sân/đạo cụ "prop"), tuyệt đối không dùng 1 khối hộp trơn!
      * "mapLabels" (BẮT BUỘC cho mọi đề Maps):
        - **TUYỆT ĐỐI CẤM GỘP NHÃN — BẮT BUỘC 1 PHÒNG = 1 NHÃN RIÊNG**: Không bao giờ gộp 2 hay nhiều khu vực vào chung 1 chuỗi kiểu "25m Pool, Seating & Reception" hay "Café & SE Changing Room".
        - Mỗi phòng, khu vực, hành lang, lối vào (Entrance), sân bãi, bể bơi, bến tàu... phải là **1 phần tử riêng biệt** khớp 1:1 với từng chữ trên ảnh đề gốc. Ví dụ với đề Sports Centre phải tách rời từng cái: "Changing room", "25m Pool", "Seating", "Reception", "Entrance", "Gym", "Outdoor courts" (East / West), "Leisure pool", "Sports shop", "Café", "Sports hall", "Dance studio" (1 & 2), "Changing room" (SW / SE).
@@ -186,7 +195,9 @@ KHÔNG chỉnh sửa, KHÔNG trả lại từ vựng/synonyms/dàn ý/câu mẫu
 QUY TẮC BẮT BUỘC:
 - Giữ nguyên đúng danh sách "id" của các steps đã có.
 - Nếu có Ảnh đề gốc: bám sát hình dáng thực tế của từng bồn chứa, máy móc, vật chứa, đường ống, động vật, cây cối và thứ tự mũi tên/rẽ nhánh trong ảnh gốc.
-- Mỗi step chỉ cần **4–8 phần tử "parts" / "prop" tinh gọn, chuẩn xác** (không rải 15–22 khối nhỏ lẻ gây chậm; ưu tiên "prop" + "actions" + màu Hex vật liệu phong phú để Three.js tự dựng chi tiết đẹp!).
+- **CẤM VẼ LƯỜI 1 CỤC HỘP TRƠN**:
+  + Với Process/Diagram: MỖI step BẮT BUỘC có **ít nhất 4–6 khối "parts" / "prop"** ghép thành hình dáng vật thể/máy móc hoàn chỉnh (đế đỡ + thân + phễu/nắp/ống "curved_tube" + bánh răng "gear"/chất lỏng + "actions" + "anim"). Tuyệt đối không trả về 1 khối hộp trơn!
+  + Với Maps: "envParts" + "steps[].parts" phải có đầy đủ địa hình, "paths" và **10–18 công trình/đạo cụ nhận diện được** (mái nhà "prism"/"cone", căn hộ phân tầng, cầu tàu, hàng cây "leaf_cluster", tuabin, tàu/xe đúng địa hình).
 - Chỉ sinh "detailParts" (2–4 khối) khi thực sự cần phóng đại chi tiết cực nhỏ (như cấu trúc móng chân tiến hóa); các bước thông thường thì bỏ trống.
 - Tận dụng các khối cao cấp: "rounded_box", "tapered_cylinder" (kèm topR/bottomR), "ellipsoid", "curved_tube" (kèm points), "glass_container", "gear" (anim="spin"), "steam_puff" (anim="rise"), "droplet" (anim="flow_drop").
 - Gắn "layer": "shell" | "inner" | "detail" cho các khối để chế độ X-Quang làm mờ đúng lớp vỏ ngoài.

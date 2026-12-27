@@ -1,12 +1,22 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  DEFAULT_AI_TIMEOUT_MS,
+  fetchAvailableGeminiModels,
   fetchJsonWithTimeout,
   generateTopicFromAI,
   isRequestCancelledError,
   RequestCancelledError,
+  SOFT_AI_TIMEOUT_MS,
 } from './api';
-import { QuotaExhaustedError, savePreferredGeminiModel, saveUserApiKeys, STORAGE_GEMINI_ACTIVE_KEY_IDX } from './apiKeys';
+import {
+  advanceActiveKeyIndex,
+  DEFAULT_GEMINI_MODEL,
+  QuotaExhaustedError,
+  savePreferredGeminiModel,
+  saveUserApiKeys,
+  STORAGE_GEMINI_ACTIVE_KEY_IDX,
+} from './apiKeys';
 
 test('fetchJsonWithTimeout returns parsed JSON on success', async () => {
   const originalFetch = globalThis.fetch;
@@ -198,7 +208,11 @@ const SAMPLE_GENERATED_TOPIC = {
       verbs: ['be dried'],
       synonyms: ['be dehydrated'],
       chunks: ['in the sun'],
-      parts: [{ geo: 'box', p: [0, 0.3, 0], s: [2, 0.6, 2], c: '#a67449' }],
+      parts: [
+        { geo: 'rounded_box', p: [0, 0.15, 0], s: [2.2, 0.3, 2.2], material: 'wood', color: '#a67449' },
+        { geo: 'box', prop: 'leaf_cluster', p: [0, 0.7, 0], s: [0.9, 0.9, 0.9], material: 'leaf_dry', color: '#71793e' },
+        { geo: 'sphere', p: [0, 2.8, 0], s: [0.7, 0.7, 0.7], material: 'sun_fire', color: '#f59e0b', anim: 'pulse' },
+      ],
     },
   ],
 };
@@ -356,4 +370,122 @@ test('generateTopicFromAI static fallback throws QuotaExhaustedError when all ke
     }
   }
 });
+
+test('fetchAvailableGeminiModels calls Google v1beta models endpoint directly and ranks Flash/Pro first', async () => {
+  const originalFetch = globalThis.fetch;
+  let requestedUrl = '';
+  globalThis.fetch = async (input) => {
+    requestedUrl = String(input);
+    return new Response(
+      JSON.stringify({
+        models: [
+          { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+          { name: 'models/embedding-001', supportedGenerationMethods: ['embedContent'] },
+          { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  try {
+    const res = await fetchAvailableGeminiModels(['AIzaSyScannerKey9999']);
+    assert.equal(requestedUrl.includes('generativelanguage.googleapis.com/v1beta/models?key=AIzaSyScannerKey9999'), true);
+    assert.deepEqual(
+      res.models.map((m) => m.id),
+      ['gemini-2.5-flash', 'gemini-3.5-flash-lite'],
+    );
+    assert.equal(res.models[0].recommended, true);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('generateTopicFromAI static fallback retries Maps mistakenly output as linear and refuses silent linear fallback', async () => {
+  const originalFetch = globalThis.fetch;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const storage = createMockLocalStorage();
+  (globalThis as { window?: unknown }).window = { localStorage: storage };
+  saveUserApiKeys(['AIzaSyMapKey1111111']);
+  savePreferredGeminiModel('gemini-3.5-flash-lite');
+
+  let restCallCount = 0;
+  globalThis.fetch = async (input) => {
+    const url = String(input);
+    if (url === '/api/gemini/generate-topic') {
+      return new Response('Not Found', { status: 404 });
+    }
+    restCallCount += 1;
+    // Always return wrong linear output for a Maps prompt -> must retry once (2 calls), then throw error!
+    return new Response(
+      JSON.stringify({
+        candidates: [
+          { content: { parts: [{ text: JSON.stringify(SAMPLE_GENERATED_TOPIC) }] } },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  try {
+    await assert.rejects(
+      () =>
+        generateTopicFromAI({
+          prompt: 'The two maps show an island before and after tourist development.',
+          categoryHint: 'Maps',
+        }),
+      /Bản đồ Before\/After/,
+    );
+    assert.equal(restCallCount, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
+test('AI timeout constants use 60s soft prompt and 300s hard ceiling, and advanceActiveKeyIndex rotates keys', async () => {
+  assert.equal(SOFT_AI_TIMEOUT_MS, 60_000);
+  assert.equal(DEFAULT_AI_TIMEOUT_MS, 300_000);
+
+  const originalFetch = globalThis.fetch;
+  const prevWindow = (globalThis as { window?: unknown }).window;
+  const storage = createMockLocalStorage();
+  (globalThis as { window?: unknown }).window = { localStorage: storage };
+
+  saveUserApiKeys(['AIzaSyKeyA1111111', 'AIzaSyKeyB2222222']);
+  savePreferredGeminiModel('gemini-2.5-flash');
+
+  assert.equal(storage.getItem(STORAGE_GEMINI_ACTIVE_KEY_IDX), '0');
+  assert.deepEqual(advanceActiveKeyIndex(), { rotated: true, nextIndex: 1, totalKeys: 2 });
+  assert.equal(storage.getItem(STORAGE_GEMINI_ACTIVE_KEY_IDX), '1');
+  assert.deepEqual(advanceActiveKeyIndex(), { rotated: true, nextIndex: 0, totalKeys: 2 });
+  assert.equal(storage.getItem(STORAGE_GEMINI_ACTIVE_KEY_IDX), '0');
+
+  let capturedModelHeader = '';
+  globalThis.fetch = async (_input, init) => {
+    const hdrs = (init?.headers ?? {}) as Record<string, string>;
+    capturedModelHeader = hdrs['X-Gemini-Model'] ?? '';
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  };
+
+  try {
+    await fetchJsonWithTimeout('/api/test', {}, { preferBackupModel: true, fallbackError: 'err' });
+    assert.equal(capturedModelHeader, DEFAULT_GEMINI_MODEL);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (prevWindow === undefined) {
+      delete (globalThis as { window?: unknown }).window;
+    } else {
+      (globalThis as { window?: unknown }).window = prevWindow;
+    }
+  }
+});
+
 

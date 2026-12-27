@@ -156,6 +156,25 @@ export function setActiveKeyIndex(idx: number): void {
 }
 
 /**
+ * Advances active key index to the next configured key (round-robin)
+ * when user explicitly triggers "Hủy & Load lại" during a slow AI request.
+ */
+export function advanceActiveKeyIndex(): {
+  rotated: boolean;
+  nextIndex: number;
+  totalKeys: number;
+} {
+  const userKeys = getUserApiKeys();
+  if (userKeys.length <= 1) {
+    return { rotated: false, nextIndex: 0, totalKeys: userKeys.length };
+  }
+  const current = getActiveKeyIndex(userKeys.length);
+  const nextIndex = (current + 1) % userKeys.length;
+  setActiveKeyIndex(nextIndex);
+  return { rotated: true, nextIndex, totalKeys: userKeys.length };
+}
+
+/**
  * Rotates key array so the currently active key index comes first,
  * preserving full round-robin coverage of all keys.
  */
@@ -215,3 +234,110 @@ export function maskApiKey(key: string): string {
   if (clean.length <= 10) return clean ? '••••••' : '';
   return `${clean.slice(0, 6)}••••${clean.slice(-4)}`;
 }
+
+export type GeminiModelTier = 'flash' | 'pro' | 'lite' | 'other';
+
+export interface RawGeminiModelEntry {
+  name?: string;
+  displayName?: string;
+  description?: string;
+  supportedGenerationMethods?: string[];
+}
+
+export interface DiscoveredGeminiModel {
+  id: string;
+  displayName: string;
+  description: string;
+  tier: GeminiModelTier;
+  recommended: boolean;
+  badge: string;
+}
+
+const EXCLUDED_SCAN_MODEL_PATTERN =
+  /embedding|embed|aqa|imagen|veo|lyria|tts|transcribe|robotics|computer-use|native-audio|live|bisect|customtools|deep-research|-image\b|image-generation/i;
+
+export function classifyGeminiModelTier(modelId: string): GeminiModelTier {
+  const lower = modelId.toLowerCase();
+  if (/(?:^|[-_])lite\b|flash-lite/.test(lower)) return 'lite';
+  if (/\bpro\b|-pro/.test(lower)) return 'pro';
+  if (/\bflash\b|-flash|\bhelium\b/.test(lower)) return 'flash';
+  return 'other';
+}
+
+function getModelVersionWeight(modelId: string): number {
+  const match = modelId.match(/gemini-(\d+(?:\.\d+)?)/i);
+  const baseVer = match ? Number.parseFloat(match[1]) : 0;
+  const isSnapshotOrExp = /-\d{3,}$|-\d{2}-\d{2}$|-exp\b|-experimental\b/i.test(modelId) ? -0.05 : 0;
+  const isPreview = /-preview\b/i.test(modelId) ? -0.01 : 0;
+  return baseVer + isSnapshotOrExp + isPreview;
+}
+
+export function rankAndFilterAvailableModels(
+  rawModels: RawGeminiModelEntry[],
+): DiscoveredGeminiModel[] {
+  const tierPriority: Record<GeminiModelTier, number> = {
+    flash: 0,
+    pro: 1,
+    lite: 2,
+    other: 3,
+  };
+
+  const seen = new Set<string>();
+  const filtered: Array<Omit<DiscoveredGeminiModel, 'recommended' | 'badge'>> = [];
+
+  for (const entry of rawModels) {
+    if (!entry || typeof entry !== 'object') continue;
+    const methods = Array.isArray(entry.supportedGenerationMethods)
+      ? entry.supportedGenerationMethods
+      : [];
+    if (!methods.includes('generateContent')) continue;
+
+    const rawName = typeof entry.name === 'string' ? entry.name.trim() : '';
+    if (!rawName) continue;
+    const id = rawName.replace(/^models\//i, '').replace(/\s+/g, '');
+    if (!id || seen.has(id) || EXCLUDED_SCAN_MODEL_PATTERN.test(id)) continue;
+    // Focus on Gemini models for 3D & IELTS JSON generation
+    if (!/^gemini-/i.test(id)) continue;
+
+    seen.add(id);
+    const tier = classifyGeminiModelTier(id);
+    filtered.push({
+      id,
+      displayName: typeof entry.displayName === 'string' && entry.displayName.trim() ? entry.displayName.trim() : id,
+      description: typeof entry.description === 'string' ? entry.description.trim() : '',
+      tier,
+    });
+  }
+
+  filtered.sort((a, b) => {
+    const tierDiff = tierPriority[a.tier] - tierPriority[b.tier];
+    if (tierDiff !== 0) return tierDiff;
+    const verDiff = getModelVersionWeight(b.id) - getModelVersionWeight(a.id);
+    if (Math.abs(verDiff) > 0.001) return verDiff;
+    return a.id.length - b.id.length || a.id.localeCompare(b.id);
+  });
+
+  let recommendedAssigned = false;
+  return filtered.map((m) => {
+    let recommended = false;
+    if (!recommendedAssigned && (m.tier === 'flash' || m.tier === 'pro')) {
+      recommended = true;
+      recommendedAssigned = true;
+    }
+    const badge = recommended
+      ? 'Khuyên dùng 3D'
+      : m.tier === 'flash'
+        ? 'Nhanh & Đẹp 3D'
+        : m.tier === 'pro'
+          ? 'Chi tiết cao'
+          : m.tier === 'lite'
+            ? 'Tiết kiệm quota'
+            : 'Khả dụng';
+    return {
+      ...m,
+      recommended,
+      badge,
+    };
+  });
+}
+

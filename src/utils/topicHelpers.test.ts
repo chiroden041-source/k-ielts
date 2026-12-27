@@ -1132,3 +1132,93 @@ test('scaleBar, mapLegend, paths sanitize cleanly and enforce Water vs Land clam
   assert.ok(heights.waterTopY >= 0.039, `expected waterTopY >= 0.039, got ${heights.waterTopY}`);
   assert.ok(heights.groundTopY > heights.waterTopY);
 });
+
+test('isPromptLikelyMap, enrichLazyStepParts, assessGeneratedTopicQuality prevent Maps-as-linear and single-box geometry', async () => {
+  const {
+    isPromptLikelyMap,
+    isRawPartsLazySingleBox,
+    enrichLazyStepParts,
+    assessGeneratedTopicQuality,
+  } = await import('./topicHelpers');
+
+  // 1. Maps prompt detection
+  assert.equal(isPromptLikelyMap('The two maps below show an island before and after construction.'), true);
+  assert.equal(isPromptLikelyMap('The plans show a sports centre now and after redevelopment.'), true);
+  assert.equal(isPromptLikelyMap('Describe the layout of this coastal town.', 'Maps'), true);
+  assert.equal(isPromptLikelyMap('The diagram shows how bricks are manufactured for the building industry.'), false);
+  assert.equal(isPromptLikelyMap('The line graph shows internet usage percentages between 2000 and 2020.'), false);
+
+  // 2. Lazy single-box detection & deterministic multi-part upgrade
+  assert.equal(isRawPartsLazySingleBox([]), true);
+  assert.equal(isRawPartsLazySingleBox([{ geo: 'box', p: [0, 0.5, 0], s: [1, 1, 1] }]), true);
+  assert.equal(isRawPartsLazySingleBox([{ geo: 'box', prop: 'truck', p: [0, 0.5, 0], s: [1, 1, 1] }]), false);
+  assert.equal(
+    isRawPartsLazySingleBox([
+      { geo: 'rounded_box', p: [0, 0.5, 0], s: [1, 1, 1] },
+      { geo: 'prism', p: [0, 1.3, 0], s: [1.1, 0.6, 1.1] },
+    ]),
+    false,
+  );
+
+  const upgradedProcess = enrichLazyStepParts(
+    [{ geo: 'box', p: [0, 0.5, 0], s: [1.2, 1.0, 1.2], material: 'metal', color: '#525a65' }],
+    'linear',
+  );
+  assert.ok(upgradedProcess.length >= 4);
+  assert.ok(upgradedProcess.some((p) => p.geo === 'gear' && p.anim === 'spin'));
+
+  const upgradedMapBuilding = enrichLazyStepParts(
+    [{ geo: 'box', p: [0, 0.5, 0], s: [2, 1.2, 2], material: 'ceramic_stone', color: '#e2e8f0' }],
+    'map',
+    'after',
+    'New Hotel',
+  );
+  assert.ok(upgradedMapBuilding.length >= 4);
+  assert.ok(upgradedMapBuilding.some((p) => p.geo === 'prism'));
+  assert.ok(upgradedMapBuilding.every((p) => p.mapStage === 'after'));
+
+  // 3. Quality check rejects linear output on Maps prompts
+  const wrongLinearForMap = assessGeneratedTopicQuality(
+    {
+      mode: 'linear',
+      category: 'process',
+      steps: [{ id: 1, label: 'Step 1', parts: [{ geo: 'box', p: [0, 0.5, 0], s: [1, 1, 1] }] }],
+    },
+    true,
+  );
+  assert.equal(wrongLinearForMap.ok, false);
+  assert.equal(wrongLinearForMap.reason, 'missing_map_mode');
+
+  // Rejects Maps missing before/after separation
+  const missingStagesMap = assessGeneratedTopicQuality(
+    {
+      mode: 'map',
+      category: 'maps',
+      steps: [
+        { id: 1, label: 'Pier', mapStage: 'after', parts: [{ geo: 'box', p: [0, 0.2, 0], s: [1, 0.2, 2] }] },
+        { id: 2, label: 'Hotel', mapStage: 'after', parts: [{ geo: 'box', p: [0, 0.5, 0], s: [2, 1, 2] }] },
+        { id: 3, label: 'Cafe', mapStage: 'after', parts: [{ geo: 'box', p: [0, 0.5, 0], s: [2, 1, 2] }] },
+      ],
+    },
+    true,
+  );
+  assert.equal(missingStagesMap.ok, false);
+  assert.equal(missingStagesMap.reason, 'missing_map_stages');
+
+  // 4. validateTopicSpec honors explicit Maps signals (never falls back to linear) and upgrades single-box steps
+  const validatedMap = validateTopicSpec({
+    title: 'Island Map',
+    mode: 'linear', // corrupted mode from AI despite map signals
+    category: 'maps',
+    mapYears: ['Before', 'After'],
+    steps: [
+      { id: 1, label: 'West Huts', vi: 'Chòi phía Tây', pos: [-4, 0, 0], mapStage: 'after', parts: [{ geo: 'box', p: [0, 0.5, 0], s: [1.5, 1, 1.5] }] },
+      { id: 2, label: 'Forest', vi: 'Rừng cây', pos: [4, 0, 0], mapStage: 'both', parts: [{ geo: 'box', p: [0, 0.5, 0], s: [2, 1, 2] }] },
+    ],
+  });
+  assert.equal(validatedMap.mode, 'map');
+  assert.equal(validatedMap.category, 'maps');
+  assert.ok(validatedMap.steps[0].parts.length >= 4);
+  assert.ok(validatedMap.steps[1].parts.some((p) => p.prop === 'leaf_cluster'));
+});
+

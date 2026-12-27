@@ -6,12 +6,15 @@ import {
   KeyRound,
   Loader2,
   RotateCcw,
+  Search,
   ShieldCheck,
+  Sparkles,
   Trash2,
   X,
 } from 'lucide-react';
 import {
   DEFAULT_GEMINI_MODEL,
+  type DiscoveredGeminiModel,
   getPreferredGeminiModel,
   getResolvedApiKeys,
   getUserApiKeysRawText,
@@ -21,7 +24,7 @@ import {
   savePreferredGeminiModel,
   saveUserApiKeys,
 } from '../utils/apiKeys';
-import { checkGeminiKeys, type ApiKeyCheckResult } from '../utils/api';
+import { checkGeminiKeys, fetchAvailableGeminiModels, type ApiKeyCheckResult } from '../utils/api';
 
 interface ApiKeyModalProps {
   open: boolean;
@@ -36,6 +39,10 @@ export function ApiKeyModal({ open, onClose, onKeysUpdated, onNotify }: ApiKeyMo
   const [checking, setChecking] = useState(false);
   const [checkError, setCheckError] = useState('');
   const [checkResults, setCheckResults] = useState<ApiKeyCheckResult[]>([]);
+  const [scanningModels, setScanningModels] = useState(false);
+  const [scanError, setScanError] = useState('');
+  const [scannedModels, setScannedModels] = useState<DiscoveredGeminiModel[]>([]);
+  const [scannedKeyMasked, setScannedKeyMasked] = useState('');
 
   useEffect(() => {
     if (!open) return;
@@ -43,6 +50,9 @@ export function ApiKeyModal({ open, onClose, onKeysUpdated, onNotify }: ApiKeyMo
     setModelInput(getPreferredGeminiModel());
     setCheckError('');
     setCheckResults([]);
+    setScanError('');
+    setScannedModels([]);
+    setScannedKeyMasked('');
   }, [open]);
 
   const parsedKeys = useMemo(() => parseApiKeyLines(rawInput), [rawInput]);
@@ -87,6 +97,25 @@ export function ApiKeyModal({ open, onClose, onKeysUpdated, onNotify }: ApiKeyMo
       setCheckError(err instanceof Error ? err.message : 'Không thể kiểm tra trạng thái Key lúc này.');
     } finally {
       setChecking(false);
+    }
+  };
+
+  const handleScanAvailableModels = async () => {
+    setScanningModels(true);
+    setScanError('');
+    setScannedModels([]);
+    setScannedKeyMasked('');
+    try {
+      const result = await fetchAvailableGeminiModels(parsedKeys);
+      setScannedModels(result.models);
+      setScannedKeyMasked(result.testedKeyMasked);
+      if (result.models.length === 0) {
+        setScanError('Không tìm thấy model Gemini hỗ trợ generateContent trên API Key này.');
+      }
+    } catch (err) {
+      setScanError(err instanceof Error ? err.message : 'Không thể quét danh sách model khả dụng.');
+    } finally {
+      setScanningModels(false);
     }
   };
 
@@ -166,24 +195,121 @@ export function ApiKeyModal({ open, onClose, onKeysUpdated, onNotify }: ApiKeyMo
             </ol>
           </div>
 
-          {/* Model ID input */}
-          <div className="space-y-1.5">
-            <div className="flex items-center justify-between gap-2">
-              <label htmlFor="gemini-model-input" className="text-xs font-bold text-stone-800">
-                Tên Model AI
-              </label>
-              {sanitizedModel !== DEFAULT_GEMINI_MODEL && (
-                <button
-                  type="button"
-                  data-testid="api-model-reset-btn"
-                  onClick={() => setModelInput(DEFAULT_GEMINI_MODEL)}
-                  className="text-[11px] font-semibold text-[#b83b1a] hover:underline"
-                >
-                  Đặt lại mặc định ({DEFAULT_GEMINI_MODEL})
-                </button>
-              )}
+          {/* Chọn Model AI section */}
+          <div className="space-y-2.5 rounded-xl border border-stone-200 bg-[#faf9f7] p-3.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-xs font-extrabold text-stone-900">Chọn Model AI</h3>
+                <p className="text-[11px] text-stone-500">
+                  Ưu tiên model Flash / Pro tiêu chuẩn để dựng khối 3D &amp; Maps chi tiết hơn bản Lite.
+                </p>
+              </div>
+              <button
+                type="button"
+                data-testid="api-scan-models-btn"
+                onClick={handleScanAvailableModels}
+                disabled={scanningModels}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#efd2c9] bg-white hover:bg-[#fdf1ed] disabled:opacity-60 text-xs font-bold text-[#9e2a10] transition-colors whitespace-nowrap"
+              >
+                {scanningModels ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Search className="w-3.5 h-3.5" />
+                )}
+                <span>{scanningModels ? 'Đang quét model...' : 'Quét model khả dụng'}</span>
+              </button>
             </div>
-            <div className="flex items-center gap-2">
+
+            {scanError && (
+              <div
+                role="alert"
+                data-testid="api-scan-error"
+                className="text-xs font-semibold text-red-800 bg-red-50 border border-red-200 px-3 py-2 rounded-lg"
+              >
+                {scanError}
+              </div>
+            )}
+
+            {scannedModels.length > 0 && (
+              <div
+                data-testid="api-scanned-models-list"
+                className="space-y-1.5 rounded-lg border border-stone-200 bg-white p-2.5"
+              >
+                <div className="flex items-center justify-between gap-2 px-1">
+                  <span className="text-[11px] font-bold text-stone-700">
+                    Tìm thấy {scannedModels.length} model khả dụng
+                    {scannedKeyMasked ? ` (${scannedKeyMasked})` : ''} — bấm để chọn:
+                  </span>
+                </div>
+                <div className="max-h-40 overflow-y-auto space-y-1 pr-0.5">
+                  {scannedModels.map((m) => {
+                    const isSelected = sanitizedModel === m.id;
+                    return (
+                      <button
+                        key={m.id}
+                        type="button"
+                        data-testid={`api-scanned-model-${m.id}`}
+                        onClick={() => {
+                          setModelInput(m.id);
+                          if (checkResults.length > 0) setCheckResults([]);
+                          if (checkError) setCheckError('');
+                        }}
+                        className={`w-full text-left flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-lg border text-xs transition-colors ${
+                          isSelected
+                            ? 'bg-[#fdf1ed] border-[#b83b1a] text-[#8c2a10]'
+                            : m.recommended
+                              ? 'bg-emerald-50/60 border-emerald-200 hover:bg-emerald-50 text-stone-800'
+                              : 'bg-stone-50/70 border-stone-200 hover:bg-stone-100 text-stone-800'
+                        }`}
+                      >
+                        <div className="flex items-center gap-2 min-w-0">
+                          <span className="font-mono font-bold truncate">{m.id}</span>
+                          {m.recommended && (
+                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-bold shrink-0">
+                              <Sparkles className="w-2.5 h-2.5" />
+                              {m.badge}
+                            </span>
+                          )}
+                          {!m.recommended && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                                m.tier === 'flash'
+                                  ? 'bg-orange-100 text-[#9e2a10]'
+                                  : m.tier === 'pro'
+                                    ? 'bg-sky-100 text-sky-800'
+                                    : 'bg-stone-200 text-stone-600'
+                              }`}
+                            >
+                              {m.badge}
+                            </span>
+                          )}
+                        </div>
+                        <span className="text-[11px] font-bold shrink-0 text-[#b83b1a]">
+                          {isSelected ? 'Đang chọn ✓' : 'Chọn'}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+
+            <div className="space-y-1">
+              <div className="flex items-center justify-between gap-2">
+                <label htmlFor="gemini-model-input" className="text-[11px] font-bold text-stone-700">
+                  Hoặc nhập tên Model AI thủ công
+                </label>
+                {sanitizedModel !== DEFAULT_GEMINI_MODEL && (
+                  <button
+                    type="button"
+                    data-testid="api-model-reset-btn"
+                    onClick={() => setModelInput(DEFAULT_GEMINI_MODEL)}
+                    className="text-[11px] font-semibold text-[#b83b1a] hover:underline"
+                  >
+                    Đặt lại mặc định ({DEFAULT_GEMINI_MODEL})
+                  </button>
+                )}
+              </div>
               <input
                 id="gemini-model-input"
                 data-testid="api-model-input"
@@ -198,12 +324,9 @@ export function ApiKeyModal({ open, onClose, onKeysUpdated, onNotify }: ApiKeyMo
                 autoCapitalize="off"
                 autoCorrect="off"
                 placeholder={DEFAULT_GEMINI_MODEL}
-                className="flex-1 px-3 py-2 rounded-xl border border-stone-300 bg-[#faf9f7] text-xs font-mono text-stone-900 placeholder:text-stone-400 focus:outline-none focus:border-[#b83b1a]"
+                className="w-full px-3 py-2 rounded-lg border border-stone-300 bg-white text-xs font-mono text-stone-900 placeholder:text-stone-400 focus:outline-none focus:border-[#b83b1a]"
               />
             </div>
-            <p className="text-[11px] text-stone-500">
-              Mặc định dùng <code className="font-mono text-stone-700">{DEFAULT_GEMINI_MODEL}</code>. Tự sửa trực tiếp tại đây nếu Google phát hành tên model mới.
-            </p>
           </div>
 
           {/* Multi-key textarea */}

@@ -12,15 +12,22 @@ import {
   RESCULPT_SYSTEM_PROMPT,
   UNIVERSAL_3D_SYSTEM_PROMPT,
 } from './src/utils/prompts';
-import { safeJsonExtract, validateTopicSpec } from './src/utils/topicHelpers';
+import {
+  assessGeneratedTopicQuality,
+  isPromptLikelyMap,
+  safeJsonExtract,
+  validateTopicSpec,
+} from './src/utils/topicHelpers';
 
 import {
   buildModelCandidateList,
   DEFAULT_GEMINI_MODEL,
   maskApiKey,
   parseApiKeyLines,
+  rankAndFilterAvailableModels,
   sanitizeModelName,
   shouldOmitThinkingConfig,
+  type RawGeminiModelEntry,
 } from './src/utils/apiKeys';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -255,8 +262,8 @@ function mapGeminiError(err: unknown): { status: number; message: string; code?:
     err && typeof err === 'object' && 'code' in err && typeof (err as { code?: unknown }).code === 'string'
       ? (err as { code: string }).code
       : undefined;
-  if (customStatus === 502) {
-    return { status: 502, message: raw, code: customCode };
+  if (customStatus === 502 || customStatus === 422) {
+    return { status: customStatus, message: raw, code: customCode };
   }
   if (customStatus === 429 || /RESOURCE_EXHAUSTED|429/i.test(raw)) {
     return {
@@ -920,9 +927,75 @@ async function startServer() {
     }
   });
 
+  app.post('/api/gemini/list-models', async (req, res) => {
+    try {
+      const requestedKeys = Array.isArray(req.body?.keys)
+        ? parseApiKeyLines(req.body.keys.filter((k: unknown): k is string => typeof k === 'string').join('\n'))
+        : [];
+      const resolved = resolveRequestApiKeys(req);
+      const keysToTry = requestedKeys.length > 0 ? requestedKeys : resolved.keys;
+
+      if (keysToTry.length === 0) {
+        res.status(400).json({
+          error: 'Chưa có API Key để quét danh sách model khả dụng.',
+          code: 'API_KEY_MISSING',
+        });
+        return;
+      }
+
+      let lastErrMsg = 'Không thể lấy danh sách model từ Gemini API.';
+      let sawInvalid = false;
+
+      for (const key of keysToTry) {
+        try {
+          const apiRes = await fetch(
+            `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(key)}&pageSize=100`,
+            { method: 'GET' },
+          );
+          const data = (await apiRes.json().catch(() => null)) as {
+            models?: RawGeminiModelEntry[];
+            error?: { message?: string; status?: string };
+          } | null;
+
+          if (!apiRes.ok) {
+            const msg = data?.error?.message || `HTTP ${apiRes.status}`;
+            lastErrMsg = msg;
+            if (apiRes.status === 401 || apiRes.status === 403 || /API_KEY_INVALID|PERMISSION_DENIED/i.test(msg)) {
+              sawInvalid = true;
+              continue;
+            }
+            continue;
+          }
+
+          const models = rankAndFilterAvailableModels(Array.isArray(data?.models) ? data.models : []);
+          res.json({
+            models,
+            testedKeyMasked: maskApiKey(key),
+          });
+          return;
+        } catch (err) {
+          lastErrMsg = err instanceof Error ? err.message : lastErrMsg;
+        }
+      }
+
+      if (sawInvalid) {
+        res.status(403).json({
+          error: 'API Key không hợp lệ hoặc không có quyền xem danh sách model.',
+          code: 'API_KEY_INVALID',
+        });
+        return;
+      }
+      res.status(502).json({ error: lastErrMsg });
+    } catch (err) {
+      const mapped = mapGeminiError(err);
+      res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
+    }
+  });
+
   app.post('/api/gemini/generate-topic', async (req, res) => {
     try {
       const promptText = typeof req.body?.prompt === 'string' ? req.body.prompt.trim() : '';
+      const categoryHint = typeof req.body?.categoryHint === 'string' ? req.body.categoryHint.trim() : '';
       const imageBase64 = typeof req.body?.imageBase64 === 'string' ? req.body.imageBase64.trim() : '';
       const imageMimeType =
         typeof req.body?.imageMimeType === 'string' && /^image\/(png|jpeg|jpg|webp|gif)$/i.test(req.body.imageMimeType)
@@ -934,30 +1007,41 @@ async function startServer() {
         return;
       }
 
-      const inputBlocks: Array<
-        | { type: 'text'; text: string }
-        | { type: 'image'; mime_type: string; data: string }
-      > = [];
+      const expectMap = isPromptLikelyMap(promptText, categoryHint);
 
-      if (imageBase64) {
-        const cleanData = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
-        inputBlocks.push({
-          type: 'image',
-          mime_type: imageMimeType,
-          data: cleanData,
+      const buildInputBlocks = (extraInstruction?: string) => {
+        const blocks: Array<
+          | { type: 'text'; text: string }
+          | { type: 'image'; mime_type: string; data: string }
+        > = [];
+
+        if (imageBase64) {
+          const cleanData = imageBase64.replace(/^data:image\/[a-zA-Z0-9+.-]+;base64,/, '');
+          blocks.push({
+            type: 'image',
+            mime_type: imageMimeType,
+            data: cleanData,
+          });
+        }
+
+        const mapGuidance = expectMap
+          ? '\nLƯU Ý BẮT BUỘC: Đề bài này là dạng BẢN ĐỒ (Maps). BẮT BUỘC trả về "mode": "map", "category": "maps", "theme.groundShape": "map", "mapYears", "envParts" địa hình, "paths" đường đi, "mapLabels" riêng từng khu vực và "steps" có "mapStage": "before" | "after" | "both" với 10–18 công trình/đạo cụ 3D chi tiết (tuyệt đối KHÔNG xuất linear đĩa tròn hay 1 khối hộp trơn!).'
+          : '';
+
+        const basePrompt = promptText
+          ? `Đề bài IELTS: ${promptText}\nHãy phân tích kỹ ${imageBase64 ? 'ảnh sơ đồ đính kèm và đề bài' : 'đề bài'} để tự dựng mô hình 3D Universal JSON.${mapGuidance}`
+          : `Hãy phân tích kỹ ảnh sơ đồ IELTS đính kèm để trích xuất đề bài và tự dựng mô hình 3D Universal JSON.${mapGuidance}`;
+
+        blocks.push({
+          type: 'text',
+          text: extraInstruction ? `${basePrompt}\n\n${extraInstruction}` : basePrompt,
         });
-      }
+        return blocks;
+      };
 
-      inputBlocks.push({
-        type: 'text',
-        text: promptText
-          ? `Đề bài IELTS: ${promptText}\nHãy phân tích kỹ ${imageBase64 ? 'ảnh sơ đồ đính kèm và đề bài' : 'đề bài'} để tự dựng mô hình 3D Universal JSON.`
-          : 'Hãy phân tích kỹ ảnh sơ đồ IELTS đính kèm để trích xuất đề bài và tự dựng mô hình 3D Universal JSON.',
-      });
-
-      const { outputText, usedModel, usedKeyIndex } = await runInteractionWithFallback({
+      const firstRun = await runInteractionWithFallback({
         req,
-        input: inputBlocks,
+        input: buildInputBlocks(),
         system_instruction: UNIVERSAL_3D_SYSTEM_PROMPT,
         response_format: {
           type: 'text',
@@ -966,9 +1050,66 @@ async function startServer() {
         },
       });
 
-      const parsed = parseAiJsonOrThrow(outputText);
+      let parsed = parseAiJsonOrThrow(firstRun.outputText) as Record<string, unknown>;
+      let usedModel = firstRun.usedModel;
+      let usedKeyIndex = firstRun.usedKeyIndex;
+
+      // Detect if image itself was recognized by AI as Maps even without strong text keywords
+      const aiDetectedMap =
+        expectMap ||
+        String(parsed?.mode ?? '').toLowerCase() === 'map' ||
+        String(parsed?.category ?? '').toLowerCase() === 'maps';
+
+      let quality = assessGeneratedTopicQuality(parsed, aiDetectedMap);
+
+      if (!quality.ok) {
+        try {
+          const retryRun = await runInteractionWithFallback({
+            req,
+            input: buildInputBlocks(quality.retryInstruction),
+            system_instruction: UNIVERSAL_3D_SYSTEM_PROMPT,
+            response_format: {
+              type: 'text',
+              mime_type: 'application/json',
+              schema: topicSchema,
+            },
+          });
+          const retryParsed = parseAiJsonOrThrow(retryRun.outputText) as Record<string, unknown>;
+          const retryQuality = assessGeneratedTopicQuality(retryParsed, aiDetectedMap);
+
+          if (retryQuality.ok || !expectMap || retryQuality.reason === 'lazy_geometry') {
+            parsed = retryParsed;
+            usedModel = retryRun.usedModel;
+            usedKeyIndex = retryRun.usedKeyIndex;
+            quality = retryQuality;
+          } else {
+            parsed = retryParsed;
+            quality = retryQuality;
+          }
+        } catch (retryErr) {
+          // If retry fails on hard Maps mismatch, surface clear Maps error below;
+          // if Process just had lazy_geometry and retry hit quota/timeout, keep firstRun + deterministic enrichLazyStepParts.
+          if (expectMap && (quality.reason === 'missing_map_mode' || quality.reason === 'missing_map_stages')) {
+            throw retryErr;
+          }
+        }
+      }
+
+      if (
+        aiDetectedMap &&
+        !quality.ok &&
+        (quality.reason === 'missing_map_mode' || quality.reason === 'missing_map_stages')
+      ) {
+        const err = new Error(
+          `${quality.message} Model "${usedModel}" hiện tại đang trả thiếu cấu trúc Before/After của Maps. Bạn hãy bấm "Thử lại" hoặc bấm "🔑 API Key" -> "Quét model khả dụng" để chọn model Flash/Pro mạnh hơn.`,
+        );
+        (err as Error & { status?: number; code?: string }).status = 422;
+        (err as Error & { status?: number; code?: string }).code = 'MAP_GENERATION_FAILED';
+        throw err;
+      }
+
       const topic = validateTopicSpec({
-        ...(parsed as Record<string, unknown>),
+        ...parsed,
         id: `custom-${Date.now()}`,
         isCustom: true,
       });
@@ -1207,9 +1348,10 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const httpServer = app.listen(PORT, '0.0.0.0', () => {
     console.log(`K'ielts server listening on http://localhost:${PORT}`);
   });
+  httpServer.requestTimeout = 310_000;
 }
 
 startServer().catch((err) => {

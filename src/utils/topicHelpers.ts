@@ -1313,6 +1313,240 @@ function buildDefaultConnectors(steps: StepSpec[], mode: TopicMode): ConnectorSp
   return result;
 }
 
+const MAP_STRONG_KEYWORDS =
+  /\b(maps?|floor\s?plans?|site\s?plans?|town\s?plans?|redevelopment|before\s+and\s+after|sports\s?cent(?:re|er)|shopping\s?cent(?:re|er)|coastal\s?town|ground\s+floor|car\s?park|footpath|vehicle\s+track|harbour|harbor)\b/i;
+const MAP_PLACE_KEYWORDS =
+  /\b(island|village|town|city\s+hospital|library|museum|campus|park|resort|port|neighbourhood|neighborhood|layout\s+of)\b/i;
+const CHART_OR_PROCESS_KEYWORDS =
+  /\b(line\s+graph|bar\s+chart|pie\s+chart|table|mixed\s+chart|percentage|proportion|million|tonnes|kilograms|production|consumption|expenditure|life\s+cycle|how\s+.+\s+is\s+(made|produced|manufactured|recycled))\b/i;
+
+export function isPromptLikelyMap(prompt: string, categoryHint?: string): boolean {
+  const hint = (categoryHint ?? '').trim().toLowerCase();
+  if (hint === 'map' || hint === 'maps') return true;
+  const text = prompt.trim();
+  if (!text) return false;
+  if (MAP_STRONG_KEYWORDS.test(text)) return true;
+  if (CHART_OR_PROCESS_KEYWORDS.test(text)) return false;
+  if (MAP_PLACE_KEYWORDS.test(text)) return true;
+  return false;
+}
+
+export function isRawPartsLazySingleBox(rawParts: unknown): boolean {
+  if (!Array.isArray(rawParts) || rawParts.length === 0) return true;
+  if (rawParts.length === 1) {
+    const first = rawParts[0] as Record<string, unknown> | undefined;
+    if (first && typeof first.prop === 'string' && first.prop.trim()) {
+      return false;
+    }
+    return true;
+  }
+  return false;
+}
+
+export function enrichLazyStepParts(
+  sanitizedParts: PartSpec[],
+  mode: TopicMode,
+  mapStage?: MapStage,
+  label?: string,
+): PartSpec[] {
+  if (isChartMode(mode)) return sanitizedParts;
+  if (sanitizedParts.length >= 2 || (sanitizedParts.length === 1 && sanitizedParts[0].prop)) {
+    return sanitizedParts;
+  }
+
+  const seed = sanitizedParts[0];
+  const baseMat: MaterialKind = seed?.material ?? (mode === 'map' ? 'ceramic_stone' : 'metal');
+  const baseColor = normalizeHexColor(
+    seed?.color ?? seed?.c,
+    mode === 'map' ? '#d97757' : '#525a65',
+  );
+  const w = Math.max(1.2, Math.min(4.2, seed?.s[0] ?? 1.8));
+  const h = Math.max(0.8, Math.min(3.5, seed?.s[1] ?? 1.3));
+  const d = Math.max(1.2, Math.min(4.2, seed?.s[2] ?? 1.8));
+  const cx = seed?.p[0] ?? 0;
+  const cy = seed?.p[1] ?? 0.65;
+  const cz = seed?.p[2] ?? 0;
+  const stageProp = mapStage ? { mapStage } : {};
+
+  if (mode === 'map') {
+    const isParkOrTree = /tree|park|forest|wood|garden|golf|grass|green/i.test(label ?? '');
+    if (isParkOrTree) {
+      const coreCanopy: PartSpec = seed
+        ? {
+            ...seed,
+            geo: seed.geo === 'box' ? 'ellipsoid' : seed.geo,
+            material: seed.material ?? 'leaf_dry',
+            ...stageProp,
+          }
+        : {
+            geo: 'ellipsoid',
+            p: [cx + w * 0.22, 0.65, cz + d * 0.15],
+            s: [0.9, 0.65, 0.85],
+            material: 'leaf_dry',
+            color: '#65a30d',
+            anim: 'sway',
+            ...stageProp,
+          };
+      return applySmartColorFallback([
+        coreCanopy,
+        { geo: 'rounded_box', p: [cx, 0.08, cz], s: [w * 1.15, 0.16, d * 1.15], material: 'leaf_fresh', color: '#84cc16', ...stageProp },
+        { geo: 'tapered_cylinder', p: [cx - w * 0.25, 0.55, cz], s: [0.24, 0.9, 0.24], topR: 0.14, bottomR: 0.22, material: 'wood', color: '#8b5e34', ...stageProp },
+        { geo: 'box', p: [cx - w * 0.25, 1.15, cz], s: [0.95, 0.95, 0.95], prop: 'leaf_cluster', material: 'leaf_fresh', color: '#4d7c0f', anim: 'sway', ...stageProp },
+      ]);
+    }
+    const coreBuilding: PartSpec = seed
+      ? {
+          ...seed,
+          geo: seed.geo === 'box' ? 'rounded_box' : seed.geo,
+          layer: seed.layer ?? 'shell',
+          ...stageProp,
+        }
+      : {
+          geo: 'rounded_box',
+          p: [cx, 0.2 + h * 0.45, cz],
+          s: [w, h * 0.9, d],
+          material: baseMat,
+          color: baseColor,
+          layer: 'shell',
+          ...stageProp,
+        };
+    const roofY = Math.max(0.95, cy + (seed ? seed.s[1] * 0.5 : h * 0.45) + 0.36);
+    return applySmartColorFallback([
+      coreBuilding,
+      { geo: 'rounded_box', p: [cx, 0.1, cz], s: [w * 1.18, 0.2, d * 1.18], material: 'ceramic_stone', color: '#d6cfc4', ...stageProp },
+      { geo: 'prism', p: [cx, roofY, cz], s: [w * 1.08, 0.72, d * 1.08], material: 'tea_ripe', color: '#a8442a', ...stageProp },
+      { geo: 'box', p: [cx, 0.45, cz + d * 0.51], s: [w * 0.34, 0.5, 0.1], material: 'wood', color: '#784b2a', ...stageProp },
+    ]);
+  }
+
+  const coreProcessPart: PartSpec = seed
+    ? {
+        ...seed,
+        geo: seed.geo === 'box' ? 'rounded_box' : seed.geo,
+        layer: seed.layer ?? 'shell',
+      }
+    : {
+        geo: 'rounded_box',
+        p: [cx, 0.28 + h * 0.45, cz],
+        s: [w * 0.9, h * 0.9, d * 0.9],
+        material: baseMat,
+        color: baseColor,
+        layer: 'shell',
+      };
+  const topFunnelY = Math.max(1.15, cy + (seed ? seed.s[1] * 0.5 : h * 0.45) + 0.3);
+  return applySmartColorFallback([
+    coreProcessPart,
+    { geo: 'rounded_box', p: [cx, 0.14, cz], s: [w * 1.12, 0.28, d * 1.12], material: 'ceramic_stone', color: '#c7bfb3' },
+    { geo: 'tapered_cylinder', p: [cx, topFunnelY, cz], s: [w * 0.55, 0.58, d * 0.55], topR: 0.4, bottomR: 0.22, material: 'metal', color: '#475569' },
+    { geo: 'gear', p: [cx + w * 0.48, Math.max(0.55, cy), cz], s: [0.55, 0.55, 0.2], material: 'metal', color: '#d97706', anim: 'spin', layer: 'inner' },
+    { geo: 'droplet', p: [cx, Math.max(0.6, cy), cz + d * 0.48], s: [0.22, 0.32, 0.22], material: 'water', color: '#38bdf8', anim: 'pulse', layer: 'detail' },
+  ]);
+}
+
+export interface GeneratedTopicQualityCheck {
+  ok: boolean;
+  reason?: 'missing_map_mode' | 'missing_map_stages' | 'lazy_geometry';
+  message: string;
+  retryInstruction: string;
+}
+
+export function assessGeneratedTopicQuality(
+  raw: unknown,
+  expectMap: boolean,
+): GeneratedTopicQualityCheck {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      ok: false,
+      reason: 'lazy_geometry',
+      message: 'Dữ liệu AI trả về không đúng cấu trúc JSON.',
+      retryInstruction: 'Trả về JSON hợp lệ theo schema.',
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const modeRaw = String(obj.mode ?? '').toLowerCase();
+  const categoryRaw = String(obj.category ?? '').toLowerCase();
+  const rawSteps = Array.isArray(obj.steps) ? obj.steps : [];
+
+  if (expectMap) {
+    if (modeRaw !== 'map' && categoryRaw !== 'maps') {
+      return {
+        ok: false,
+        reason: 'missing_map_mode',
+        message: 'AI chưa dựng đúng định dạng Bản đồ Before/After cho đề Maps này (tránh hiển thị nhầm sang quy trình tuyến tính).',
+        retryInstruction:
+          'LỖI NGHIÊM TRỌNG: Đây là đề dạng BẢN ĐỒ (Maps), KHÔNG PHẢI quy trình tuyến tính (linear)! BẮT BUỘC đặt "mode": "map", "category": "maps", "theme.groundShape": "map", "mapYears": ["Before", "After"], có "envParts" địa hình, "paths" đường đi, "mapLabels" riêng từng phòng/khu vực, và "steps" phân tách rõ "mapStage": "before" | "after" | "both".',
+      };
+    }
+
+    const stages = new Set<string>();
+    let totalMapParts = Array.isArray(obj.envParts) ? obj.envParts.length : 0;
+    let lazyStepCount = 0;
+    for (const s of rawSteps) {
+      if (!s || typeof s !== 'object') continue;
+      const st = s as Record<string, unknown>;
+      if (typeof st.mapStage === 'string') stages.add(st.mapStage.toLowerCase());
+      const partsArr = Array.isArray(st.parts) ? st.parts : [];
+      totalMapParts += partsArr.length;
+      if (isRawPartsLazySingleBox(partsArr)) lazyStepCount += 1;
+    }
+    const rawLabels = Array.isArray(obj.mapLabels) ? obj.mapLabels : [];
+    for (const l of rawLabels) {
+      if (l && typeof l === 'object' && typeof (l as Record<string, unknown>).mapState === 'string') {
+        stages.add(String((l as Record<string, unknown>).mapState).toLowerCase());
+      }
+    }
+
+    const hasBeforeStage = stages.has('before') || stages.has('both') || stages.has('kept');
+    const hasAfterStage = stages.has('after') || stages.has('both') || stages.has('kept');
+    if (rawSteps.length < 3 || !hasBeforeStage || !hasAfterStage) {
+      return {
+        ok: false,
+        reason: 'missing_map_stages',
+        message: 'Bản đồ AI sinh ra đang thiếu phân tách hai giai đoạn Before và After.',
+        retryInstruction:
+          'BẮT BUỘC chia rõ hai giai đoạn Before & After trong "steps" (với "mapStage": "before" / "after" / "both"), kèm "mapYears", "envParts" địa hình, "paths" đường đi và "mapLabels" đầy đủ.',
+      };
+    }
+
+    if (totalMapParts < 10 || (rawSteps.length > 0 && lazyStepCount / rawSteps.length >= 0.6)) {
+      return {
+        ok: false,
+        reason: 'lazy_geometry',
+        message: 'Mô hình bản đồ còn quá sơ sài (chỉ dùng khối hộp đơn lẻ).',
+        retryInstruction:
+          'CẤM VẼ LƯỜI 1 KHỐI HỘP TRƠN! Hãy dựng sa bàn Maps chi tiết gồm nền địa hình trong "envParts", đường xá trong "paths", và ít nhất 10–18 công trình/đạo cụ 3D ghép nhiều khối (tường + mái dốc prism/cone + cửa/cây leaf_cluster/xe/tàu) rải đều ở before và after.',
+      };
+    }
+
+    return { ok: true, message: 'OK', retryInstruction: '' };
+  }
+
+  if (!isChartMode(modeRaw as TopicMode) && rawSteps.length > 0) {
+    let lazySteps = 0;
+    for (const s of rawSteps) {
+      if (!s || typeof s !== 'object') {
+        lazySteps += 1;
+        continue;
+      }
+      const st = s as Record<string, unknown>;
+      if (isRawPartsLazySingleBox(st.parts)) {
+        lazySteps += 1;
+      }
+    }
+    if (lazySteps / rawSteps.length >= 0.5) {
+      return {
+        ok: false,
+        reason: 'lazy_geometry',
+        message: 'Mô hình 3D AI sinh ra quá đơn giản (mỗi bước chỉ có 1 khối trơn).',
+        retryInstruction:
+          'CẤM VẼ LƯỜI 1 CỤC HỘP TRƠN! Mỗi bước trong "steps" BẮT BUỘC phải ghép ít nhất 4–6 thành phần "parts" / "prop" (đế đỡ + thân máy/bồn chứa rounded_box/tapered_cylinder + nắp/phễu/ống curved_tube + bánh răng gear/nước/khói) kèm "actions" và "anim" rõ ràng.',
+      };
+    }
+  }
+
+  return { ok: true, message: 'OK', retryInstruction: '' };
+}
+
 export function validateTopicSpec(raw: unknown): TopicSpec {
   if (!raw || typeof raw !== 'object') {
     throw new Error('Dữ liệu mô hình 3D không hợp lệ (không phải object JSON).');
@@ -1324,20 +1558,28 @@ export function validateTopicSpec(raw: unknown): TopicSpec {
   }
 
   const modeRaw = String(obj.mode ?? 'linear').toLowerCase() as TopicMode;
-  const mode: TopicMode = VALID_MODES.has(modeRaw) ? modeRaw : 'linear';
+  const hasExplicitMapSignals =
+    String(obj.category ?? '').toLowerCase() === 'maps' ||
+    (Array.isArray(obj.mapLabels) && obj.mapLabels.length > 0) ||
+    (Array.isArray(obj.mapYears) && obj.mapYears.length >= 2);
+  const mode: TopicMode =
+    hasExplicitMapSignals && !isChartMode(modeRaw)
+      ? 'map'
+      : VALID_MODES.has(modeRaw)
+        ? modeRaw
+        : 'linear';
 
   let steps: StepSpec[] = rawSteps.map((sRaw, idx) => {
     const s = (sRaw && typeof sRaw === 'object' ? sRaw : {}) as Record<string, unknown>;
     const rawParts = Array.isArray(s.parts) ? s.parts : [];
     const sanitizedParts = rawParts.map(sanitizePart).filter((p): p is PartSpec => p !== null);
-    if (!isChartMode(mode) && sanitizedParts.length === 0) {
-      sanitizedParts.push(
-        { geo: 'box', p: [0, 0.2, 0], s: [1.6, 0.4, 1.6], material: 'ceramic_stone', color: '#d6cfc4', c: '#d6cfc4' },
-        { geo: 'cylinder', p: [0, 0.9, 0], s: [0.9, 1.0, 0.9], material: 'metal', color: '#525a65', c: '#525a65' },
-        { geo: 'cone', p: [0, 1.7, 0], s: [1.1, 0.65, 1.1], material: 'wood', color: '#a67449', c: '#a67449' },
-      );
-    }
-    const parts = sanitizedParts.length > 0 ? applySmartColorFallback(sanitizedParts) : [];
+    const mapStageRawPre = typeof s.mapStage === 'string' ? (s.mapStage.toLowerCase() as MapStage) : undefined;
+    const validStagePre = mapStageRawPre && VALID_MAP_STAGES.has(mapStageRawPre) ? mapStageRawPre : undefined;
+    const stepLabelStr = typeof s.label === 'string' ? s.label : '';
+    const upgradedParts = !isChartMode(mode)
+      ? enrichLazyStepParts(sanitizedParts, mode, validStagePre, stepLabelStr)
+      : sanitizedParts;
+    const parts = upgradedParts.length > 0 ? applySmartColorFallback(upgradedParts) : [];
 
     const spreadX = Number(((idx - (rawSteps.length - 1) / 2) * 5.2).toFixed(2));
     const angle = (idx / rawSteps.length) * Math.PI * 2 - Math.PI / 2;

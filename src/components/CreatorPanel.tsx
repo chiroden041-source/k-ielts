@@ -2,7 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import { ImagePlus, KeyRound, RotateCcw, Sparkles, X } from 'lucide-react';
 import type { TopicSpec } from '../types/topic';
 import { generateTopicFromAI, isRequestCancelledError } from '../utils/api';
-import { isApiKeyActionableError } from '../utils/apiKeys';
+import { advanceActiveKeyIndex, isApiKeyActionableError } from '../utils/apiKeys';
 import { compressImageToDataUrl } from '../utils/imageUtils';
 import { LadybugLoadingBar } from './LadybugLoadingBar';
 import { useSmartProgress } from '../hooks/useSmartProgress';
@@ -78,7 +78,7 @@ export function CreatorPanel({ open, categoryHint, onClose, onTopicCreated, onOp
     setLoading(false);
   };
 
-  const handleGenerate = async () => {
+  const handleGenerate = async (preferBackupModel = false) => {
     if (!prompt.trim() && !imageBase64) {
       setError('Vui lòng nhập đề bài IELTS hoặc dán/tải ảnh sơ đồ trước khi dựng 3D.');
       return;
@@ -92,9 +92,11 @@ export function CreatorPanel({ open, categoryHint, onClose, onTopicCreated, onOp
     try {
       const newTopic = await generateTopicFromAI({
         prompt: prompt.trim(),
+        categoryHint,
         imageBase64: imageBase64 || undefined,
         imageMimeType: imageBase64 ? imageMimeType : undefined,
         signal: controller.signal,
+        preferBackupModel,
       });
       if (controller.signal.aborted) return;
       const compressedSourceImage = imageBase64
@@ -119,9 +121,17 @@ export function CreatorPanel({ open, categoryHint, onClose, onTopicCreated, onOp
     } finally {
       if (abortRef.current === controller) {
         abortRef.current = null;
+        setLoading(false);
       }
-      setLoading(false);
     }
+  };
+
+  const handleRetryFresh = () => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+    progress.reset();
+    advanceActiveKeyIndex();
+    void handleGenerate(true);
   };
 
   return (
@@ -229,7 +239,7 @@ export function CreatorPanel({ open, categoryHint, onClose, onTopicCreated, onOp
               <button
                 type="button"
                 data-testid="creator-generate-btn"
-                onClick={handleGenerate}
+                onClick={() => void handleGenerate(false)}
                 className="w-full py-2.5 px-4 rounded-lg bg-[#b83b1a] hover:bg-[#9b3014] text-white text-sm font-semibold transition-colors flex items-center justify-center gap-2 whitespace-nowrap"
               >
                 <Sparkles className="w-4 h-4" />
@@ -244,6 +254,11 @@ export function CreatorPanel({ open, categoryHint, onClose, onTopicCreated, onOp
             <LadybugLoadingBar
               percent={progress.percent}
               stageLabel={progress.label}
+              elapsedSec={progress.elapsedSec}
+              softTimeoutOpen={progress.softTimeoutPromptVisible}
+              onContinueWaiting={progress.acknowledgeSoftTimeout}
+              onRetryFresh={handleRetryFresh}
+              onStopAll={handleCancel}
               onCancel={handleCancel}
               cancelLabel="Hủy tạo mô hình"
               compact
@@ -264,7 +279,7 @@ export function CreatorPanel({ open, categoryHint, onClose, onTopicCreated, onOp
                 <button
                   type="button"
                   data-testid="creator-retry-btn"
-                  onClick={handleGenerate}
+                  onClick={() => void handleGenerate(false)}
                   className="inline-flex items-center justify-center gap-1.5 px-2.5 py-1 rounded-md bg-white hover:bg-red-100 border border-red-300 text-red-900 text-xs font-bold transition-colors whitespace-nowrap shrink-0"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
